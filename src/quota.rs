@@ -57,6 +57,29 @@ impl Signal {
     }
 }
 
+/// How a subscription stands against the clock.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pace {
+    /// The share of quota left minus the share of time left, in the window
+    /// where that is smallest. Above zero the quota outlasts its window, and
+    /// what is not used by the reset is lost. Below zero it runs out before
+    /// the window does. Zero when nothing is known.
+    pub spare: f32,
+    /// That window in words: `87% used with 5d to go`.
+    pub words: Option<String>,
+}
+
+/// How a subscription's quota stands, which gives its figure a colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Standing {
+    #[default]
+    Fine,
+    /// At the rate it is used it runs out before its window resets.
+    Early,
+    /// Used up, or refused until a reset.
+    Out,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Health {
     Ok,
@@ -74,6 +97,42 @@ struct AgentState {
     out_until: Option<u64>,
     #[serde(default)]
     needs_login: bool,
+}
+
+/// Where a window is heading if it goes on being used as it has been since
+/// it began: empty before its reset, or with quota left that is then lost.
+/// Nothing when it is too early to tell or the window is spent. Early means
+/// little time gone and little used: a tenth of a week used in its first
+/// two hours is worth saying.
+fn heading(window: &Window, now: u64) -> String {
+    let length = u64::from(window.minutes) * 60;
+    let to_go = window.resets_at.saturating_sub(now);
+    let elapsed = length.saturating_sub(to_go) as f32;
+    let used = window.used_percent;
+    let too_early = elapsed <= 0.0 || (elapsed < 0.05 * length as f32 && used < 10.0);
+    if too_early || used >= 99.95 {
+        return String::new();
+    }
+    let by_reset = used * length as f32 / elapsed;
+    if by_reset >= 110.0 {
+        format!("runs out in ~{}", roughly((100.0 - used) * elapsed / used))
+    } else if by_reset <= 90.0 {
+        format!("~{:.0}% will go unused", 100.0 - by_reset)
+    } else {
+        "on pace".to_string()
+    }
+}
+
+/// A length of time as an estimate deserves: one unit, rounded.
+fn roughly(secs: f32) -> String {
+    let minutes = (secs / 60.0).round().max(1.0);
+    if minutes < 60.0 {
+        format!("{minutes:.0}m")
+    } else if minutes < 48.0 * 60.0 {
+        format!("{:.0}h", minutes / 60.0)
+    } else {
+        format!("{:.0}d", minutes / 1440.0)
+    }
 }
 
 /// How long an agent is left alone when it reports a limit without saying
@@ -127,7 +186,20 @@ impl Quotas {
                 state.needs_login = false;
             }
         }
-        *state != before
+        let mut changed = *state != before;
+        // One family of the agent's models is at work, so nothing holds for
+        // the agent as a whole. A refusal filed under the agent itself came
+        // from a model alb could not name, and a lost sign-in is back.
+        if let Signal::Working { .. } = signal
+            && let Some((whole, _)) = signal.agent().split_once(':')
+            && let Some(agent) = self.agents.get_mut(whole)
+            && (agent.out_until.is_some() || agent.needs_login)
+        {
+            agent.out_until = None;
+            agent.needs_login = false;
+            changed = true;
+        }
+        changed
     }
 
     pub fn health(&self, agent: &str, now: u64) -> Health {
@@ -136,6 +208,12 @@ impl Quotas {
             Some(_) if self.out_until(agent, now).is_some() => Health::Cooling,
             _ => Health::Ok,
         }
+    }
+
+    /// True when figures of its own show that this agent, or this family of
+    /// an agent's models, has quota left.
+    pub fn has_room(&self, agent: &str, now: u64) -> bool {
+        self.health(agent, now) == Health::Ok && self.live_windows(agent, now).next().is_some()
     }
 
     /// Why the agent cannot take work right now, or `None` when it can.
@@ -171,14 +249,37 @@ impl Quotas {
         self.agents.get(agent).into_iter().flat_map(|state| &state.windows).filter(move |w| w.resets_at > now)
     }
 
-    /// The share of quota left, from 0 to 1, in the fullest window that has
-    /// not reset yet. 1 when nothing is known.
-    pub fn remaining(&self, agent: &str, now: u64) -> f32 {
+    /// How the agent stands against the clock, judged by the window in
+    /// which it is furthest behind.
+    pub fn pace(&self, agent: &str, now: u64) -> Pace {
         if self.health(agent, now) != Health::Ok {
-            return 0.0;
+            return Pace { spare: -1.0, words: None };
         }
-        let fullest = self.live_windows(agent, now).map(|w| w.used_percent).fold(0.0, f32::max);
-        (1.0 - fullest / 100.0).clamp(0.0, 1.0)
+        self.live_windows(agent, now)
+            .filter(|w| w.minutes > 0)
+            .map(|w| {
+                let to_go = w.resets_at - now;
+                let left = 1.0 - w.used_percent / 100.0;
+                let time_left = (to_go as f32 / (w.minutes as f32 * 60.0)).clamp(0.0, 1.0);
+                Pace {
+                    spare: (left - time_left).clamp(-1.0, 1.0),
+                    words: Some(format!("{:.0}% used with {} to go", w.used_percent, span(to_go))),
+                }
+            })
+            .min_by(|a, b| a.spare.total_cmp(&b.spare))
+            .unwrap_or_default()
+    }
+
+    /// How the quota of `agent` stands right now.
+    pub fn standing(&self, agent: &str, now: u64) -> Standing {
+        let used_up = self.used_percent(agent, now).is_some_and(|used| used >= 100);
+        if used_up || self.health(agent, now) == Health::Cooling {
+            Standing::Out
+        } else if self.live_windows(agent, now).any(|window| heading(window, now).starts_with("runs out")) {
+            Standing::Early
+        } else {
+            Standing::Fine
+        }
     }
 
     /// The usage windows in short form, `5h 78% · wk 31%`, or `None`.
@@ -223,8 +324,10 @@ impl Quotas {
             const CELLS: usize = 12;
             let filled = ((window.used_percent / 100.0 * CELLS as f32).round() as usize).min(CELLS);
             let bar = "█".repeat(filled) + &"░".repeat(CELLS - filled);
-            let left = span(window.resets_at.saturating_sub(now));
-            lines.push(format!("{label}  {bar}  {:.0}%  resets in {left}", window.used_percent));
+            // The longest a span gets is seven letters: `23h 59m`, `49m 20s`.
+            let reset = format!("resets in {}", span(window.resets_at.saturating_sub(now)));
+            let row = format!("{label}  {bar}  {:>3.0}%  {reset:<17}  {}", window.used_percent, heading(window, now));
+            lines.push(row.trim_end().to_string());
         }
         lines
     }
@@ -284,18 +387,18 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_nothing_is_known_about_is_fine_and_full() {
+    fn an_agent_nothing_is_known_about_is_fine() {
         let q = Quotas::default();
         assert_eq!(q.health("claude", NOW), Health::Ok);
         assert_eq!(q.unavailable("claude", NOW), None);
-        assert_eq!(q.remaining("claude", NOW), 1.0);
+        assert_eq!(q.used_percent("claude", NOW), None);
         assert_eq!(q.summary("claude", NOW), None);
     }
 
     #[test]
-    fn remaining_follows_the_fullest_window() {
+    fn the_short_form_names_each_window_and_the_figure_is_the_fullest() {
         let q = with(&[usage("codex", &[(300, 91.0, NOW + HOUR), (10080, 15.0, NOW + 100 * HOUR)])]);
-        assert!((q.remaining("codex", NOW) - 0.09).abs() < 0.001);
+        assert_eq!(q.used_percent("codex", NOW), Some(91));
         assert_eq!(q.summary("codex", NOW).as_deref(), Some("5h 91% · wk 15%"));
         assert_eq!(q.health("codex", NOW), Health::Ok);
     }
@@ -304,8 +407,98 @@ mod tests {
     fn a_window_that_has_reset_no_longer_counts() {
         let q = with(&[usage("codex", &[(300, 91.0, NOW + HOUR), (10080, 15.0, NOW + 100 * HOUR)])]);
         let later = NOW + 2 * HOUR;
-        assert!((q.remaining("codex", later) - 0.85).abs() < 0.001);
+        assert_eq!(q.used_percent("codex", later), Some(15));
         assert_eq!(q.summary("codex", later).as_deref(), Some("wk 15%"));
+    }
+
+    #[test]
+    fn nothing_known_is_neither_ahead_of_the_clock_nor_behind() {
+        assert_eq!(Quotas::default().pace("claude", NOW), Pace { spare: 0.0, words: None });
+    }
+
+    #[test]
+    fn quota_that_outlasts_its_window_has_some_to_spare() {
+        // a week 40% used with one day of seven to go: most of the rest
+        // would be lost at the reset
+        let q = with(&[usage("codex", &[(10080, 40.0, NOW + 24 * HOUR)])]);
+        let pace = q.pace("codex", NOW);
+        assert!((pace.spare - (0.60 - 1.0 / 7.0)).abs() < 0.001, "{pace:?}");
+        assert_eq!(pace.words.as_deref(), Some("40% used with 1d to go"));
+    }
+
+    #[test]
+    fn quota_spent_faster_than_the_clock_is_behind() {
+        let q = with(&[usage("claude", &[(10080, 87.0, NOW + 5 * 24 * HOUR)])]);
+        let pace = q.pace("claude", NOW);
+        assert!((pace.spare - (0.13 - 5.0 / 7.0)).abs() < 0.001, "{pace:?}");
+        assert_eq!(pace.words.as_deref(), Some("87% used with 5d to go"));
+        // the same figure on the last day of the week is on pace
+        let q = with(&[usage("claude", &[(10080, 87.0, NOW + 22 * HOUR)])]);
+        assert!(q.pace("claude", NOW).spare.abs() < 0.01);
+    }
+
+    #[test]
+    fn the_tightest_window_sets_the_pace() {
+        // the week is fine; the 5-hour window is nearly gone with most of
+        // it still to run
+        let q = with(&[usage("codex", &[(300, 90.0, NOW + 4 * HOUR), (10080, 15.0, NOW + 6 * 24 * HOUR)])]);
+        let pace = q.pace("codex", NOW);
+        assert!((pace.spare - (0.10 - 0.8)).abs() < 0.001, "{pace:?}");
+        assert_eq!(pace.words.as_deref(), Some("90% used with 4h to go"));
+        // once that window has reset only the week counts
+        assert_eq!(q.pace("codex", NOW + 5 * HOUR).words.as_deref(), Some("15% used with 5d 19h to go"));
+    }
+
+    #[test]
+    fn an_agent_that_is_out_has_nothing_to_spare() {
+        let q = with(&[limit("claude", Some(NOW + HOUR))]);
+        assert_eq!(q.pace("claude", NOW).spare, -1.0);
+    }
+
+    #[test]
+    fn a_family_that_works_again_clears_what_is_held_against_the_whole_agent() {
+        // seen 2026-12-04: agy refused a request on the model it had chosen
+        // itself, and alb, not knowing the model, took the whole agent out
+        // for three days. Its other family of models answered the next
+        // minute and the mark stayed, as a lost sign-in would have.
+        let mut q = with(&[limit("agy", Some(NOW + 80 * HOUR))]);
+        q.apply(&Signal::LoginNeeded { agent: "agy".into() }, NOW);
+        assert!(q.apply(&Signal::Working { agent: "agy:claude".into() }, NOW));
+        assert_eq!(q.health("agy", NOW), Health::Ok);
+        // what is held against another agent stays
+        let mut q = with(&[limit("codex", Some(NOW + HOUR))]);
+        q.apply(&Signal::Working { agent: "agy:claude".into() }, NOW);
+        assert_eq!(q.health("codex", NOW), Health::Cooling);
+    }
+
+    #[test]
+    fn a_subscription_stands_fine_early_or_out() {
+        let day = 24 * HOUR;
+        let week = |used_percent, to_go| Window { minutes: 10_080, used_percent, resets_at: NOW + to_go };
+        let usage = |agent: &str, window| Signal::Usage { agent: agent.into(), windows: vec![window] };
+        let mut q = with(&[limit("one", Some(NOW + HOUR))]);
+        // a fifth used with one day of seven gone: it will not last the week
+        q.apply(&usage("claude", week(20.0, 6 * day)), NOW);
+        assert_eq!(q.standing("claude", NOW), Standing::Early);
+        q.apply(&usage("codex", week(40.0, day)), NOW);
+        assert_eq!(q.standing("codex", NOW), Standing::Fine);
+        q.apply(&usage("agy:gemini", week(100.0, 3 * day)), NOW);
+        assert_eq!(q.standing("agy:gemini", NOW), Standing::Out);
+        assert_eq!(q.standing("one", NOW), Standing::Out, "refused, whatever its figures say");
+        assert_eq!(q.standing("nobody", NOW), Standing::Fine);
+    }
+
+    #[test]
+    fn room_is_only_claimed_where_figures_show_it() {
+        let mut q = with(&[limit("agy", Some(NOW + 80 * HOUR))]);
+        let window = |used_percent| Window { minutes: 300, used_percent, resets_at: NOW + HOUR };
+        q.apply(&Signal::Usage { agent: "agy:claude".into(), windows: vec![window(7.0)] }, NOW);
+        q.apply(&Signal::Usage { agent: "agy:gemini".into(), windows: vec![window(100.0)] }, NOW);
+        assert!(q.has_room("agy:claude", NOW));
+        assert!(!q.has_room("agy:gemini", NOW), "used up");
+        assert!(!q.has_room("agy:other", NOW), "nothing known");
+        assert!(!q.has_room("agy", NOW), "refused");
+        assert!(!q.has_room("agy:claude", NOW + 2 * HOUR), "the figures are of a window that is over");
     }
 
     #[test]
@@ -313,7 +506,6 @@ mod tests {
         let q = with(&[limit("claude", Some(NOW + 2 * HOUR + 600))]);
         assert_eq!(q.health("claude", NOW), Health::Cooling);
         assert_eq!(q.unavailable("claude", NOW).as_deref(), Some("is out of quota for another 2h 10m"));
-        assert_eq!(q.remaining("claude", NOW), 0.0);
         assert_eq!(q.next_return(NOW), Some(NOW + 2 * HOUR + 600));
 
         let after = NOW + 3 * HOUR;
@@ -337,9 +529,51 @@ mod tests {
         let q = with(&[usage("codex", &[(10080, 41.0, NOW + 100 * HOUR), (300, 75.0, NOW + 2 * HOUR + 600)])]);
         assert_eq!(
             q.report("codex", NOW),
-            ["5h  █████████░░░  75%  resets in 2h 10m", "wk  █████░░░░░░░  41%  resets in 4d 4h"]
+            [
+                "5h  █████████░░░   75%  resets in 2h 10m   runs out in ~57m",
+                "wk  █████░░░░░░░   41%  resets in 4d 4h    on pace",
+            ]
         );
         assert_eq!(q.report("claude", NOW), Vec::<String>::new());
+    }
+
+    #[test]
+    fn what_the_dashboard_says_of_a_window_starts_in_one_column() {
+        // seen 2026-12-04: "resets in 49m 20s" is a letter longer than
+        // "resets in 6d 20h" and pushed what came after it out of line
+        let q = with(&[usage("codex", &[(10080, 87.0, NOW + 5 * 24 * HOUR), (300, 95.0, NOW + 49 * 60 + 20)])]);
+        let rows = q.report("codex", NOW);
+        assert!(rows[0].contains("resets in 49m 20s"), "{rows:?}");
+        let column = |row: &String| row.find("runs out").map(|at| row[..at].chars().count());
+        assert!(column(&rows[0]).is_some(), "{rows:?}");
+        assert_eq!(column(&rows[0]), column(&rows[1]), "{rows:?}");
+    }
+
+    #[test]
+    fn the_dashboard_says_where_each_window_is_heading() {
+        let day = 24 * HOUR;
+        let heading = |used: f32, to_go: u64| {
+            let q = with(&[usage("claude", &[(10080, used, NOW + to_go)])]);
+            let row = q.report("claude", NOW).pop().unwrap();
+            row.split_once("resets in ")
+                .unwrap()
+                .1
+                .split_once("  ")
+                .map_or("", |(_, verdict)| verdict.trim())
+                .to_string()
+        };
+        // seen 2026-12-04: 87% of the week gone after two days of seven
+        assert_eq!(heading(87.0, 5 * day), "runs out in ~7h");
+        // most of a week still there the day before it starts over
+        assert_eq!(heading(44.0, day), "~49% will go unused");
+        assert_eq!(heading(0.0, day), "~100% will go unused");
+        assert_eq!(heading(50.0, 3 * day + 12 * HOUR), "on pace");
+        // too early in the window to tell, unless a good part is gone already
+        // (seen 2026-12-04: 12% of a week in its first two hours)
+        assert_eq!(heading(3.0, 7 * day - HOUR), "");
+        assert_eq!(heading(12.0, 7 * day - 2 * HOUR), "runs out in ~15h");
+        // nothing to tell once it is spent
+        assert_eq!(heading(100.0, 2 * day), "");
     }
 
     #[test]

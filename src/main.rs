@@ -29,39 +29,64 @@ Runs the official claude, codex and agy programs as tabs. Each one runs
 exactly as it does in your own terminal, with your own login.
 
   type and press Enter alb picks the agent and model for every message.
+                       While you type, the status line says who would get
+                       it and why; after Enter it says who did.
                        Planning, building and routine work each have an
-                       order of choices; the status line says who and why.
-                       A new task goes to the subscription with the most
-                       quota left, the order of choices deciding when they
-                       are about even, so all of them are used.
-                       A follow-up stays with the agent that holds the
-                       conversation while that agent has quota to spare.
-                       After 15 minutes without a word or any work the
-                       next message is a new task.
+                       order of choices. A new task goes to the
+                       subscription whose quota has the most to spare for
+                       the time left before it resets, the order of choices
+                       deciding when they are about even, so none runs out
+                       early and none is left unused.
+                       A conversation stays with its agent for as long as
+                       that agent can run, and a quick question does not
+                       change its model. After 15 minutes without a word or
+                       any work the agent on screen still keeps the next
+                       message unless another is clearly better off.
                        A plan is saved to a file and waits for your Enter
                        before anything is built.
-                       A message that leaves the agent it was talking to
-                       says where the work stands. When one hits its limit mid-task the task
-                       moves to the next agent after 3 seconds (Esc
-                       cancels). Tabs show ◐ out of quota, ✗ needs login.
-  esc, shift+tab, arrows
+                       A message that changes agent takes along what was
+                       said since that agent last took part. When an agent
+                       hits its limit mid-task the task moves to the next
+                       one after 3 seconds (Esc cancels).
+  shift+enter          a new line in the message (also alt+enter, ctrl+j).
+                       A long message wraps and the bar grows with it.
+  up / down            your earlier messages, kept for the project
+  /                    in the empty bar: the keys go straight to the agent,
+                       so its own menu of commands shows. A command of
+                       alb's own typed this way is still run by alb, Esc
+                       takes a half-typed one back, and a file path comes
+                       back to the bar as the start of a message.
+  !                    a message that begins with ! is a line for the
+                       agent's own shell mode. It goes as typed to the
+                       agent on screen, or to the one named with @, and
+                       alb adds nothing to it.
+  esc, shift+tab, other arrows
                        keys that are not text go to the agent on screen, so
                        they do what they do in that CLI. When the agent asks
                        something (a permission, a menu) it gets all keys
-                       until it is answered.
+                       until it is answered. While its own lists are being
+                       walked with the arrows, up goes to it as well.
   ctrl+\\               type one message straight into the agent, for its
-                       own menus and completion; then typing is alb's again
+                       own history and completion; then typing is alb's again
   @agent / @model      in front of a task: use that agent or model once
-  /pin <agent>         send every task to one agent until /unpin
+                       (tab completes the name)
+  /pin <agent>         send every task to one agent until /unpin; /pin on
+                       its own pins the agent on screen
   /loop every 10m: <task>
                        run a task in the background on a timer, in an
                        agent's headless mode (/loops lists, /loop stop L1)
-  /usage               how much of each subscription is used (also ctrl+u in
-                       the empty prompt bar)
-  alt+1-9              jump to an agent (or click its tab, or /tab <name>)
+  /usage               how much of each subscription is used, whether it
+                       will run out or go unused before its reset, and who
+                       would get a new task (also ctrl+u in the empty bar)
+  shift+left / right   the tab to the left or right. alt+1-9 jumps to one,
+                       and so does a click on it or /tab <name>.
   shift+pgup / pgdn    scroll back and forward
   /quit                leave alb (also ctrl+c twice)
-  /help                show the keys again
+  /help                the keys and commands on one page
+
+Tabs: ● is the agent on screen, ○ one that is not. An agent that is not on
+screen shows ↻ while it works, ? when it asks you something and ✓ when it
+has finished since you last looked. ◐ is out of quota, ✗ needs a login.
 
 alb keeps one transcript and one state file for the project, copied from
 the agents' own session logs, so an agent can pick up where another left
@@ -210,7 +235,7 @@ fn watch_agy_usage(command: String, agent: String, tx: SyncSender<AppEvent>) {
 fn start_memory_layer(
     home: &Path,
     workspace: Workspace,
-    claude_usage: bool,
+    cfg: &Config,
     tx: SyncSender<AppEvent>,
 ) -> (Option<Box<dyn SessionWatch>>, Option<String>) {
     if let Err(error) = workspace.prepare() {
@@ -224,7 +249,7 @@ fn start_memory_layer(
     // Claude Code hands its usage figures to a status line command. alb
     // offers itself as that command only when the user has none of their
     // own, so nothing they set up is replaced.
-    let wanted = claude_usage && !user_has_status_line(home, &workspace.cwd);
+    let wanted = cfg.claude_usage && !user_has_status_line(home, &workspace.cwd);
     let usage_capture = match (wanted, std::env::current_exe()) {
         (true, Ok(helper)) => Some(UsageCapture { helper, file: home.join(".alb").join("claude-usage.json") }),
         _ => None,
@@ -235,6 +260,7 @@ fn start_memory_layer(
             project: workspace.cwd,
             claude_projects: home.join(".claude").join("projects"),
             codex_sessions: home.join(".codex").join("sessions"),
+            agy_home: home.join(".gemini").join("antigravity-cli"),
             usage_capture,
         },
         Duration::from_secs(1),
@@ -243,6 +269,12 @@ fn start_memory_layer(
             let _ = tx.send(AppEvent::Signal(signal));
         },
     );
+    // Codex writes how full its windows are into its own session logs.
+    // The newest of them is read from the start, so the first choice of
+    // the day is not made on a figure from the last time codex ran here.
+    for agent in cfg.agents.iter().filter(|agent| agent.kind() == AgentKind::Codex) {
+        mirror.watch_codex_usage(&agent.name);
+    }
     (Some(Box::new(mirror)), note)
 }
 
@@ -257,15 +289,18 @@ fn run(terminal: &mut DefaultTerminal, cfg: Config, colors: HostColors, cwd: Pat
     let plans_dir = workspace.as_ref().map_or_else(|| cwd.join(".alb"), |w| w.data_dir.clone()).join("plans");
     let repo_root = workspace.as_ref().and_then(|w| w.repo_root.clone());
     let state_file = home.as_ref().map(|home| home.join(".alb").join("state.json"));
+    // What was typed into the prompt bar is kept with the project's other
+    // shared files, and not at all when the shared memory is turned off.
+    let history_file = workspace.as_ref().filter(|_| cfg.memory).map(|w| w.data_dir.join("history"));
     let (watch, note) = match (cfg.memory, home, workspace) {
-        (true, Some(home), Some(workspace)) => start_memory_layer(&home, workspace, cfg.claude_usage, tx.clone()),
+        (true, Some(home), Some(workspace)) => start_memory_layer(&home, workspace, &cfg, tx.clone()),
         (true, ..) => (None, Some("memory is off: no home folder is set".to_string())),
         (false, ..) => (None, None),
     };
     for agent in cfg.agents.iter().filter(|agent| agent.kind() == AgentKind::Agy) {
         watch_agy_usage(agent.command.clone(), agent.name.clone(), tx.clone());
     }
-    let env = Env { colors, cwd, plans_dir, watch, repo_root, state_file };
+    let env = Env { colors, cwd, plans_dir, watch, repo_root, state_file, history_file };
     let mut app = App::new(cfg, size.width, size.height, env, tx.clone());
     if let Some(note) = note {
         app.announce(note);

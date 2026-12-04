@@ -46,6 +46,20 @@ impl Talk {
     pub fn live(&self, now: Instant, idle: Duration) -> bool {
         self.moved_at.is_some_and(|at| now.saturating_duration_since(at) < idle)
     }
+
+    /// True while the agent is at work on something that was said to it:
+    /// it has drawn without a break for `working_for`, and the last of it
+    /// is no longer ago than the gap between two frames.
+    pub fn working(&self, now: Instant, working_for: Duration) -> bool {
+        self.working_until(working_for).is_some_and(|until| now < until)
+    }
+
+    /// When a run of work that is going on counts as over, unless the
+    /// agent draws again before then.
+    pub fn working_until(&self, working_for: Duration) -> Option<Instant> {
+        let (since, last) = (self.drawing_since?, self.last_drawn?);
+        (self.moved_at.is_some() && last.saturating_duration_since(since) >= working_for).then(|| last + RUN_GAP)
+    }
 }
 
 #[cfg(test)]
@@ -95,6 +109,42 @@ mod tests {
         }
         assert!(talk.live(start + minutes(42), IDLE), "the answer came two minutes ago");
         assert!(!talk.live(start + minutes(56), IDLE));
+    }
+
+    #[test]
+    fn an_agent_counts_as_working_while_it_draws_and_a_moment_after() {
+        let start = Instant::now();
+        let mut talk = Talk::default();
+        talk.said(start);
+        assert!(!talk.working(start, WORKING), "nothing drawn yet");
+        let mut at = start;
+        while at < start + Duration::from_secs(5) {
+            at += Duration::from_millis(200);
+            talk.drew(at, WORKING);
+        }
+        assert!(talk.working(at + Duration::from_millis(500), WORKING));
+        assert_eq!(talk.working_until(WORKING), Some(at + RUN_GAP));
+        assert!(!talk.working(at + RUN_GAP, WORKING), "silent for a whole gap: the work is over");
+    }
+
+    #[test]
+    fn starting_up_and_redrawing_are_not_working() {
+        let start = Instant::now();
+        // a program that is starting draws for seconds; nobody has spoken
+        let mut starting = Talk::default();
+        for tenth in 0..50 {
+            starting.drew(start + Duration::from_millis(tenth * 100), WORKING);
+        }
+        assert!(!starting.working(start + Duration::from_secs(5), WORKING));
+        assert_eq!(starting.working_until(WORKING), None);
+
+        // one burst after a resize
+        let mut resized = Talk::default();
+        resized.said(start);
+        for ms in [0, 5, 30] {
+            resized.drew(start + Duration::from_millis(ms), WORKING);
+        }
+        assert!(!resized.working(start + Duration::from_millis(40), WORKING));
     }
 
     #[test]

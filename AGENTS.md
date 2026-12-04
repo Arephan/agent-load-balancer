@@ -14,7 +14,12 @@ Rust TUI that load-balances the official claude/codex/agy CLIs. Read docs/DESIGN
   work stands; notes written below its marker line are kept.
 - Typing goes to alb's prompt bar by default (`auto`), so every message is routed. alb types into an agent only when
   `ready.rs` sees its input box and nothing that takes the keys away from it. A new kind of question a CLI can show
-  is a new test there, with the screen as it was seen.
+  is a new test there, with the screen as it was seen. Before it presses Enter alb checks that the box still shows
+  what it pasted (`shows_message`); a new way a CLI draws a typed message is a test there too. After Enter it
+  looks once more and presses Enter again only when the message still stands in a box drawn as a box
+  (`still_shows_message`): a CLI that has just started can drop the key.
+- A message that begins with `/` or `!` belongs to the CLI (a command of its own, a line for its shell). It is sent
+  as typed: never routed, never with a note from alb, and a limit that follows it hands nothing over.
 - Never type `/model` into Claude Code for the user: it rewrites their saved default model. A model is changed by
   restarting on the same session (`--resume <id> --model <x>`), which `App::launch` does.
 - Anything that happens on a timer must be reachable from `App::next_deadline`: the real main loop sleeps until then.

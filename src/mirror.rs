@@ -2,18 +2,21 @@
 //! following the session logs the CLIs write themselves.
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::Value;
 
 use crate::app::SessionWatch;
 use crate::config::{AgentKind, AgentSpec};
 use crate::quota::Signal;
 pub use crate::transcript::parse_utc;
 use crate::transcript::{
-    Tail, Turn, TurnKind, build_state, claude_signal, claude_usage, codex_session_start, codex_signal, new_session_id,
-    parse_claude_line, parse_codex_line, render_turn,
+    Tail, Turn, TurnKind, agy_request, agy_signal, build_brief, build_state, claude_signal, claude_usage,
+    codex_session_start, codex_signal, new_session_id, parse_agy_line, parse_claude_line, parse_codex_line,
+    render_turn,
 };
 use crate::workspace::slug;
 
@@ -28,6 +31,8 @@ pub struct MirrorPaths {
     pub claude_projects: PathBuf,
     /// `~/.codex/sessions`
     pub codex_sessions: PathBuf,
+    /// `~/.gemini/antigravity-cli`
+    pub agy_home: PathBuf,
     /// Set when Claude Code may be given alb's status line helper.
     pub usage_capture: Option<UsageCapture>,
 }
@@ -55,6 +60,27 @@ pub enum Source {
     /// Codex picks its own id. Its log is the one that began in this project
     /// at or after this moment.
     Codex { started: SystemTime },
+    /// agy picks its own id too, and its readable transcript does not say
+    /// which folder it belongs to. Its prompt history does: the transcript
+    /// is the one that begins with something typed in this project at or
+    /// after this moment.
+    Agy { started: SystemTime },
+}
+
+/// Something typed into agy in this project that no conversation has been
+/// matched to yet.
+struct Typed {
+    /// As typed, with every run of white space as one space.
+    text: String,
+    /// How many more rounds to look for a conversation that begins with it.
+    /// A message that carries a conversation on never finds one.
+    rounds: u8,
+}
+
+/// White space written one way, so the same text compares equal wherever
+/// it was copied from.
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 const TRANSCRIPT_HEADER: &str = "# Conversation in this project\n\n\
@@ -75,6 +101,11 @@ struct Tracked {
     /// "It works" has been reported since the session began or since the
     /// last sign of trouble, so it need not be said again for every reply.
     said_working: bool,
+    /// agy only: its prompt history, read as it grows.
+    history: Option<Tail>,
+    /// agy only: what the history shows was typed here and is not yet
+    /// matched to a conversation.
+    typed: Vec<Typed>,
 }
 
 /// The part that does the work, one step at a time. `Mirror` runs it on a
@@ -89,6 +120,44 @@ pub struct Worker {
     signals: Vec<Signal>,
     /// Usage files to watch: the agent, the file, and what it last held.
     usage_files: Vec<(String, PathBuf, String)>,
+    /// The codex agents whose usage is looked up, whether or not one of
+    /// their sessions is followed yet.
+    codex_agents: Vec<String>,
+    /// When codex's logs were last searched for a newer usage report.
+    usage_looked: Option<Instant>,
+    /// The time written on the newest codex usage report handed out.
+    codex_usage_at: String,
+}
+
+/// How long codex's usage figures may go without a look at its other
+/// sessions, and how many of its newest logs are opened for that.
+const CODEX_USAGE_EVERY: Duration = Duration::from_secs(30);
+const CODEX_LOGS_OPENED: usize = 3;
+/// How much of the end of a log is read for it. One real log was 81 MB.
+const LOG_END_BYTES: u64 = 256 * 1024;
+
+/// The time written on a line of a codex log, or nothing.
+fn line_time(line: &str) -> String {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|record| record["timestamp"].as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// The last usage report in a codex log, as the line it is on and the time
+/// written on it.
+fn last_usage_report(path: &Path) -> Option<(String, String)> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(LOG_END_BYTES))).ok()?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end).ok()?;
+    // A first line cut in two is not a record and is passed over.
+    String::from_utf8_lossy(&end).lines().rev().filter(|line| line.contains("token_count")).find_map(|line| {
+        let at = line_time(line);
+        let reports = matches!(codex_signal(line, ""), Some(Signal::Usage { .. }));
+        (reports && !at.is_empty()).then(|| (at, line.to_string()))
+    })
 }
 
 impl Worker {
@@ -100,10 +169,55 @@ impl Worker {
             recent: VecDeque::new(),
             signals: Vec::new(),
             usage_files: Vec::new(),
+            codex_agents: Vec::new(),
+            usage_looked: None,
+            codex_usage_at: String::new(),
         }
     }
 
+    /// Has the usage of a codex agent looked up from now on, starting with
+    /// the next round. Its figures are wanted for the first choice of the
+    /// day, which is made before its tab has ever been opened.
+    pub fn watch_codex_usage(&mut self, agent: &str) {
+        if !self.codex_agents.iter().any(|name| name == agent) {
+            self.codex_agents.push(agent.to_string());
+            self.usage_looked = None;
+            // A report already handed out was not for this agent.
+            self.codex_usage_at.clear();
+        }
+    }
+
+    /// Looks for a usage report newer than the last one handed out, in any
+    /// of codex's sessions. The limits are the account's, whichever window
+    /// or folder the work was done in, and a session alb did not start is
+    /// as good a witness as one it did. Only the figures are taken.
+    pub fn refresh_codex_usage(&mut self) {
+        self.usage_looked = Some(Instant::now());
+        let agents = &self.codex_agents;
+        if agents.is_empty() {
+            return;
+        }
+        let mut logs = Vec::new();
+        collect_logs(&self.paths.codex_sessions, 4, &mut logs);
+        let mut by_age: Vec<(SystemTime, PathBuf)> =
+            logs.into_iter().filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path))).collect();
+        by_age.sort();
+        let newest = by_age
+            .iter()
+            .rev()
+            .take(CODEX_LOGS_OPENED)
+            .filter_map(|(_, path)| last_usage_report(path))
+            .max_by(|a, b| a.0.cmp(&b.0));
+        let Some((at, line)) = newest.filter(|(at, _)| *at > self.codex_usage_at) else { return };
+        let news: Vec<Signal> = agents.iter().filter_map(|agent| codex_signal(&line, agent)).collect();
+        self.signals.extend(news);
+        self.codex_usage_at = at;
+    }
+
     pub fn track(&mut self, agent: &str, source: Source) {
+        if matches!(source, Source::Codex { .. }) {
+            self.watch_codex_usage(agent);
+        }
         self.tracked.push(Tracked {
             agent: agent.to_string(),
             source,
@@ -111,7 +225,22 @@ impl Worker {
             announced: false,
             last_said: None,
             said_working: false,
+            history: None,
+            typed: Vec::new(),
         });
+    }
+
+    /// What `reader` has to be told to carry on a conversation the other
+    /// agents held, with where the whole of it is. `None` when it has seen
+    /// everything.
+    pub fn brief(&self, reader: &str) -> Option<String> {
+        let turns: Vec<(String, Turn)> = self.recent.iter().cloned().collect();
+        let said = build_brief(&self.paths.project, &turns, reader)?;
+        // The agents run in the project folder: a path from there is enough
+        // when the record is kept inside it.
+        let record = self.paths.data_dir.join("transcript.md");
+        let record = record.strip_prefix(&self.paths.project).unwrap_or(&record);
+        Some(format!("{said}\n\nThe whole record is in {}.", record.display()))
     }
 
     /// Reports the usage figures in `file` whenever its contents change.
@@ -129,6 +258,9 @@ impl Worker {
     /// Copies whatever the agents logged since the last call. Returns how
     /// many new turns were written.
     pub fn poll(&mut self) -> io::Result<usize> {
+        if self.usage_looked.is_none_or(|at| at.elapsed() >= CODEX_USAGE_EVERY) {
+            self.refresh_codex_usage();
+        }
         for (agent, file, last) in &mut self.usage_files {
             let Ok(now) = std::fs::read_to_string(&*file) else { continue };
             if now != *last {
@@ -141,7 +273,9 @@ impl Worker {
         let mut count = 0;
 
         for index in 0..self.tracked.len() {
-            if self.tracked[index].tail.is_none() {
+            if let Source::Agy { started } = self.tracked[index].source {
+                self.follow_agy(index, started);
+            } else if self.tracked[index].tail.is_none() {
                 let Some(path) = self.locate(&self.tracked[index].source) else { continue };
                 self.bound.push(path.clone());
                 self.tracked[index].tail = Some(Tail::new(path));
@@ -152,7 +286,23 @@ impl Worker {
                 let signal = match tracked.source {
                     Source::Claude { .. } => claude_signal(&line, &tracked.agent),
                     Source::Codex { .. } => codex_signal(&line, &tracked.agent),
+                    // agy says nothing about limits here; alb reads those
+                    // off its screen. A reply says it is at work.
+                    Source::Agy { .. } => agy_signal(&line, &tracked.agent),
                 };
+                // A usage report no newer than one already handed out, from
+                // this session or another, says nothing new.
+                let signal = signal.filter(|signal| {
+                    let at = if matches!(signal, Signal::Usage { .. }) { line_time(&line) } else { String::new() };
+                    if at.is_empty() {
+                        return true;
+                    }
+                    let news = at > self.codex_usage_at;
+                    if news {
+                        self.codex_usage_at = at;
+                    }
+                    news
+                });
                 match signal {
                     // Said already for this session; every reply would repeat it.
                     Some(Signal::Working { .. }) if tracked.said_working => {}
@@ -169,7 +319,15 @@ impl Worker {
                 let turns = match tracked.source {
                     Source::Claude { .. } => parse_claude_line(&line),
                     Source::Codex { .. } => parse_codex_line(&line),
+                    Source::Agy { .. } => parse_agy_line(&line),
                 };
+                // A refusal by agy is read off its screen and never passes
+                // here, so every request it answers says anew that it works.
+                if matches!(tracked.source, Source::Agy { .. })
+                    && turns.iter().any(|turn| matches!(turn.kind, TurnKind::User(_)))
+                {
+                    tracked.said_working = false;
+                }
                 for turn in turns {
                     if matches!(turn.kind, TurnKind::User(_) | TurnKind::Assistant(_)) {
                         let repeats = tracked.last_said.as_ref() == Some(&turn.kind);
@@ -209,6 +367,70 @@ impl Worker {
         Ok(count)
     }
 
+    /// Keeps an agy run pointed at the conversation it is in. agy's prompt
+    /// history says what was typed in which folder; the conversation is the
+    /// one whose transcript begins with that text. A conversation the user
+    /// starts later in the same run is found the same way.
+    fn follow_agy(&mut self, index: usize, started: SystemTime) {
+        /// At one round a second, long enough for agy to create the file.
+        const ROUNDS: u8 = 20;
+        let Ok(since) = started.duration_since(SystemTime::UNIX_EPOCH) else { return };
+        // Two seconds of slack for clock rounding.
+        let since_ms = u64::try_from(since.as_millis()).unwrap_or(u64::MAX).saturating_sub(2000);
+
+        let history = self.paths.agy_home.join("history.jsonl");
+        let lines =
+            self.tracked[index].history.get_or_insert_with(|| Tail::new(history)).read_new_lines().unwrap_or_default();
+        let mut typed = std::mem::take(&mut self.tracked[index].typed);
+        for line in lines {
+            let Ok(entry) = serde_json::from_str::<Value>(&line) else { continue };
+            let here = entry["workspace"].as_str().is_some_and(|folder| Path::new(folder) == self.paths.project);
+            let in_this_run = entry["timestamp"].as_u64().is_some_and(|at| at >= since_ms);
+            if let Some(text) = entry["display"].as_str().filter(|_| here && in_this_run) {
+                typed.push(Typed { text: squeezed(text), rounds: ROUNDS });
+            }
+        }
+        if let Some((which, path)) = self.agy_conversation(&typed, since.as_secs().saturating_sub(2)) {
+            typed.remove(which);
+            self.bound.push(path.clone());
+            let tracked = &mut self.tracked[index];
+            // A second conversation in one run gets a heading of its own.
+            tracked.announced = false;
+            tracked.last_said = None;
+            tracked.tail = Some(Tail::new(path));
+        }
+        typed.retain_mut(|waiting| {
+            waiting.rounds -= 1;
+            waiting.rounds > 0
+        });
+        self.tracked[index].typed = typed;
+    }
+
+    /// The transcript of a conversation that began, since `since`, with one
+    /// of the texts in `typed`, and which of them it was.
+    fn agy_conversation(&self, typed: &[Typed], since: u64) -> Option<(usize, PathBuf)> {
+        if typed.is_empty() {
+            return None;
+        }
+        let since = SystemTime::UNIX_EPOCH + Duration::from_secs(since);
+        let conversations = std::fs::read_dir(self.paths.agy_home.join("brain")).ok()?;
+        conversations.flatten().find_map(|folder| {
+            // A folder is made when its conversation begins, so the many
+            // older ones are passed over without being opened.
+            if folder.metadata().and_then(|meta| meta.modified()).is_ok_and(|made| made < since) {
+                return None;
+            }
+            let path = folder.path().join(".system_generated").join("logs").join("transcript_full.jsonl");
+            if self.bound.contains(&path) {
+                return None;
+            }
+            let step = serde_json::from_str::<Value>(&first_line(&path)?).ok()?;
+            let began_with = squeezed(agy_request(step["content"].as_str().filter(|_| step["type"] == "USER_INPUT")?));
+            let which = typed.iter().position(|waiting| waiting.text == began_with)?;
+            Some((which, path))
+        })
+    }
+
     /// Finds the log file for an agent run, if the CLI has created it yet.
     fn locate(&self, source: &Source) -> Option<PathBuf> {
         match source {
@@ -225,6 +447,8 @@ impl Worker {
                         })
                 })
             }
+            // Found by `follow_agy`, which also has to keep looking.
+            Source::Agy { .. } => None,
         }
     }
 }
@@ -250,11 +474,6 @@ fn first_line(path: &Path) -> Option<String> {
     Some(line)
 }
 
-enum Request {
-    Track(String, Source),
-    WatchUsage(String, PathBuf),
-}
-
 /// The log Claude Code keeps for a session, once it has created it. That
 /// happens with the first message, not when the session starts.
 fn claude_log(claude_projects: &Path, project: &Path, session_id: &str) -> Option<PathBuf> {
@@ -274,7 +493,10 @@ fn claude_log(claude_projects: &Path, project: &Path, session_id: &str) -> Optio
 
 /// Runs a `Worker` in the background for the life of the app.
 pub struct Mirror {
-    requests: Option<mpsc::Sender<Request>>,
+    /// Shared with the thread, so the app can ask for a brief at any moment.
+    worker: Arc<Mutex<Worker>>,
+    /// Wakes the thread before its time. Dropping it tells the thread to end.
+    wake: Option<mpsc::Sender<()>>,
     usage_capture: Option<UsageCapture>,
     claude_projects: PathBuf,
     project: PathBuf,
@@ -287,45 +509,58 @@ impl Mirror {
     pub fn start(paths: MirrorPaths, every: Duration, on_signal: impl Fn(Signal) + Send + 'static) -> Mirror {
         let usage_capture = paths.usage_capture.clone();
         let (claude_projects, project) = (paths.claude_projects.clone(), paths.project.clone());
-        let (sender, requests) = mpsc::channel::<Request>();
+        let worker = Arc::new(Mutex::new(Worker::new(paths)));
+        let (wake, woken) = mpsc::channel::<()>();
+        let shared = worker.clone();
         let thread = std::thread::spawn(move || {
-            let mut worker = Worker::new(paths);
             loop {
-                match requests.recv_timeout(every) {
-                    Ok(Request::Track(agent, source)) => worker.track(&agent, source),
-                    Ok(Request::WatchUsage(agent, file)) => worker.watch_usage(&agent, file),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        // The app is closing: copy what is left, then stop.
-                        let _ = worker.poll();
-                        worker.take_signals().into_iter().for_each(&on_signal);
-                        return;
-                    }
+                // The app is closing when the other end is gone: copy what
+                // is left, then stop.
+                let closing = woken.recv_timeout(every) == Err(mpsc::RecvTimeoutError::Disconnected);
+                let signals = {
+                    let mut worker = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    // A failed write (disk full, folder removed) is retried
+                    // on the next round; there is nobody to report it to.
+                    let _ = worker.poll();
+                    worker.take_signals()
+                };
+                signals.into_iter().for_each(&on_signal);
+                if closing {
+                    return;
                 }
-                // A failed write (disk full, folder removed) is retried on
-                // the next round; there is nobody to report it to here.
-                let _ = worker.poll();
-                worker.take_signals().into_iter().for_each(&on_signal);
             }
         });
-        Mirror { requests: Some(sender), usage_capture, claude_projects, project, thread: Some(thread) }
+        Mirror { worker, wake: Some(wake), usage_capture, claude_projects, project, thread: Some(thread) }
     }
 
-    fn ask(&self, request: Request) {
-        if let Some(requests) = &self.requests {
-            let _ = requests.send(request);
+    fn worker(&self) -> MutexGuard<'_, Worker> {
+        self.worker.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has the thread look at the logs now rather than at its next round.
+    fn wake(&self) {
+        if let Some(wake) = &self.wake {
+            let _ = wake.send(());
         }
     }
 
     fn follow(&self, agent: &str, source: Source) {
-        self.ask(Request::Track(agent.to_string(), source));
+        self.worker().track(agent, source);
+        self.wake();
+    }
+
+    /// Has the usage of a codex agent looked up from its own logs, from
+    /// now on and before any session of it is started here.
+    pub fn watch_codex_usage(&self, agent: &str) {
+        self.worker().watch_codex_usage(agent);
+        self.wake();
     }
 }
 
 impl Drop for Mirror {
     fn drop(&mut self) {
         // Closing the channel tells the thread to do a last copy and end.
-        self.requests = None;
+        self.wake = None;
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -354,7 +589,8 @@ impl SessionWatch for Mirror {
                 if let Some(capture) = &self.usage_capture
                     && !spec.args.iter().any(|arg| arg == "--settings")
                 {
-                    self.ask(Request::WatchUsage(spec.name.clone(), capture.file.clone()));
+                    self.worker().watch_usage(&spec.name, capture.file.clone());
+                    self.wake();
                     let command =
                         format!("{} __statusline {}", shell_quote(&capture.helper), shell_quote(&capture.file));
                     let settings = serde_json::json!({ "statusLine": { "type": "command", "command": command } });
@@ -366,10 +602,21 @@ impl SessionWatch for Mirror {
                 self.follow(&spec.name, Source::Codex { started: SystemTime::now() });
                 Vec::new()
             }
-            // agy keeps its conversations in a database alb does not read
-            // yet, and gemini's resume is by index. Not followed for now.
+            AgentKind::Agy => {
+                self.follow(&spec.name, Source::Agy { started: SystemTime::now() });
+                Vec::new()
+            }
+            // gemini's resume is by index. Not followed for now.
             _ => Vec::new(),
         }
+    }
+
+    fn brief(&self, reader: &str) -> Option<String> {
+        let mut worker = self.worker();
+        // The mirror looks at the logs once a second. A message sent right
+        // after a reply must still carry that reply.
+        let _ = worker.poll();
+        worker.brief(reader)
     }
 
     fn has_conversation(&self, spec: &AgentSpec, session_id: &str) -> Option<bool> {
@@ -420,6 +667,7 @@ mod tests {
             project: dir.path().join("project"),
             claude_projects: dir.path().join("claude/projects"),
             codex_sessions: dir.path().join("codex/sessions"),
+            agy_home: dir.path().join("agy"),
             usage_capture: None,
         };
         for folder in [&paths.data_dir, &paths.project, &paths.claude_projects, &paths.codex_sessions] {
@@ -451,6 +699,41 @@ mod tests {
             fs::write(&path, meta + "\n").unwrap();
             path
         }
+    }
+
+    impl Rig {
+        /// The readable transcript agy keeps of one conversation.
+        fn agy_log(&self, id: &str) -> PathBuf {
+            let folder = self.paths.agy_home.join("brain").join(id).join(".system_generated/logs");
+            fs::create_dir_all(&folder).unwrap();
+            folder.join("transcript_full.jsonl")
+        }
+        /// Records that `text` was typed into agy in `workspace`, the way
+        /// agy keeps its prompt history.
+        fn agy_typed(&self, text: &str, workspace: &Path) {
+            fs::create_dir_all(&self.paths.agy_home).unwrap();
+            let line = serde_json::json!({"display": text, "timestamp": 1_796_400_000_000u64, "workspace": workspace});
+            append(&self.paths.agy_home.join("history.jsonl"), &line.to_string());
+        }
+    }
+
+    fn agy_asked(text: &str) -> String {
+        let content = format!(
+            "<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>"
+        );
+        serde_json::json!({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+            "created_at": "2026-12-04T16:59:10Z", "content": content
+        })
+        .to_string()
+    }
+
+    fn agy_replied(text: &str) -> String {
+        serde_json::json!({
+            "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2026-12-04T16:59:12Z", "content": text
+        })
+        .to_string()
     }
 
     fn append(path: &Path, line: &str) {
@@ -647,6 +930,126 @@ mod tests {
         );
     }
 
+    /// What codex writes after a request: how full its windows are.
+    fn codex_usage_at(at: &str, five_hours: f32, week: f32) -> String {
+        serde_json::json!({
+            "timestamp": at, "type": "event_msg",
+            "payload": {"type": "token_count", "rate_limits": {
+                "primary": {"used_percent": five_hours, "window_minutes": 300, "resets_at": 1_796_415_102u64},
+                "secondary": {"used_percent": week, "window_minutes": 10080, "resets_at": 1_796_907_047u64}
+            }}
+        })
+        .to_string()
+    }
+
+    fn week_used(signals: &[Signal]) -> Vec<f32> {
+        signals
+            .iter()
+            .filter_map(|signal| match signal {
+                Signal::Usage { agent, windows } if agent == "codex" => windows.last().map(|week| week.used_percent),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn codex_usage_is_taken_from_whichever_of_its_sessions_reported_last() {
+        // seen 2026-12-04: alb showed codex's week at 22% when it was 44%.
+        // The figure only moved when a session this alb had started
+        // finished a turn, and codex had been at work in another window.
+        let mut rig = rig();
+        let elsewhere = rig.codex_log("other", Path::new("/elsewhere"), "2026-12-01T00:00:00Z");
+        append(&elsewhere, &codex_usage_at("2026-12-04T17:00:00.000Z", 31.0, 44.0));
+        rig.worker.track("codex", Source::Codex { started: SystemTime::now() });
+        rig.worker.poll().unwrap();
+        assert_eq!(week_used(&rig.worker.take_signals()), [44.0]);
+        assert_eq!(rig.transcript(), "", "nothing said in that session is copied");
+
+        // nothing new since: nothing is said twice
+        rig.worker.refresh_codex_usage();
+        assert_eq!(week_used(&rig.worker.take_signals()), Vec::<f32>::new());
+
+        // a later report in the same session, after a line that is not one
+        append(&elsewhere, CODEX_REPLY);
+        append(&elsewhere, &codex_usage_at("2026-12-04T17:05:00.000Z", 35.0, 45.0));
+        append(&elsewhere, CODEX_REPLY);
+        rig.worker.refresh_codex_usage();
+        assert_eq!(week_used(&rig.worker.take_signals()), [45.0]);
+    }
+
+    #[test]
+    fn codex_usage_is_known_before_codex_is_ever_started() {
+        // seen 2026-12-04: the first choice of the day was made on a figure
+        // days old, because nobody had opened codex's tab yet
+        let mut rig = rig();
+        let elsewhere = rig.codex_log("other", Path::new("/elsewhere"), "2026-12-01T00:00:00Z");
+        append(&elsewhere, &codex_usage_at("2026-12-04T17:00:00.000Z", 31.0, 44.0));
+        rig.worker.poll().unwrap();
+        rig.worker.watch_codex_usage("codex");
+        rig.worker.poll().unwrap();
+        assert_eq!(week_used(&rig.worker.take_signals()), [44.0]);
+    }
+
+    #[test]
+    fn the_running_mirror_reports_codex_usage_with_no_codex_session_of_its_own() {
+        let rig = rig();
+        let elsewhere = rig.codex_log("other", Path::new("/elsewhere"), "2026-12-01T00:00:00Z");
+        append(&elsewhere, &codex_usage_at("2026-12-04T17:00:00.000Z", 31.0, 44.0));
+        let (tx, rx) = mpsc::channel();
+        let mirror = Mirror::start(rig.paths.clone(), Duration::from_secs(3600), move |signal| {
+            let _ = tx.send(signal);
+        });
+        mirror.watch_codex_usage("codex");
+        let signal = rx.recv_timeout(Duration::from_secs(5)).expect("a usage report");
+        assert_eq!(week_used(&[signal]), [44.0]);
+    }
+
+    #[test]
+    fn an_older_report_never_replaces_a_newer_one() {
+        let mut rig = rig();
+        let project = rig.paths.project.clone();
+        rig.worker.track("codex", Source::Codex { started: long_ago() });
+        // this alb's own session reported at 17:10
+        let ours = rig.codex_log("ours", &project, "2026-12-04T17:00:00Z");
+        append(&ours, &codex_usage_at("2026-12-04T17:10:00.000Z", 40.0, 50.0));
+        rig.worker.poll().unwrap();
+        assert_eq!(week_used(&rig.worker.take_signals()), [50.0]);
+        // a session elsewhere was written to later, but its last report is older
+        let elsewhere = rig.codex_log("zz-other", Path::new("/elsewhere"), "2026-12-01T00:00:00Z");
+        append(&elsewhere, &codex_usage_at("2026-12-04T17:05:00.000Z", 35.0, 45.0));
+        append(&elsewhere, CODEX_REPLY);
+        rig.worker.refresh_codex_usage();
+        assert_eq!(week_used(&rig.worker.take_signals()), Vec::<f32>::new(), "still 50%");
+    }
+
+    #[test]
+    fn codex_usage_is_found_at_the_end_of_a_very_long_log() {
+        // one of the real logs was 81 MB: only its end is read
+        let mut rig = rig();
+        let long = rig.codex_log("long", Path::new("/elsewhere"), "2026-12-01T00:00:00Z");
+        let filler = format!("{}\n", CODEX_REPLY.replace("Tests written.", &"x".repeat(2000)));
+        let mut text = String::new();
+        text.push_str(&format!("{}\n", codex_usage_at("2026-12-04T10:00:00.000Z", 1.0, 2.0)));
+        for _ in 0..400 {
+            text.push_str(&filler);
+        }
+        text.push_str(&format!("{}\n", codex_usage_at("2026-12-04T17:00:00.000Z", 31.0, 44.0)));
+        fs::OpenOptions::new().append(true).open(&long).unwrap().write_all(text.as_bytes()).unwrap();
+        rig.worker.track("codex", Source::Codex { started: SystemTime::now() });
+        rig.worker.poll().unwrap();
+        assert_eq!(week_used(&rig.worker.take_signals()), [44.0]);
+    }
+
+    #[test]
+    fn nobody_looks_at_codex_logs_when_codex_is_not_one_of_the_agents() {
+        let mut rig = rig();
+        let elsewhere = rig.codex_log("other", Path::new("/elsewhere"), "2026-12-01T00:00:00Z");
+        append(&elsewhere, &codex_usage_at("2026-12-04T17:00:00.000Z", 31.0, 44.0));
+        rig.worker.track("claude", Source::Claude { session_id: "n1".into() });
+        rig.worker.poll().unwrap();
+        assert_eq!(rig.worker.take_signals(), []);
+    }
+
     #[test]
     fn working_is_reported_once_per_session_and_again_after_trouble() {
         let mut rig = rig();
@@ -799,6 +1202,142 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(rig.transcript().matches("## claude session").count(), 1);
+    }
+
+    // ---- agy ---------------------------------------------------------------
+
+    #[test]
+    fn an_agy_conversation_is_found_by_what_was_typed_in_this_project() {
+        // seen 2026-12-04: after agy answered, the next agent was told
+        // "nothing from agy is in the transcript"
+        let mut rig = rig();
+        let project = rig.paths.project.clone();
+        // a conversation someone began elsewhere at the same time
+        rig.agy_typed("deploy the site", Path::new("/elsewhere"));
+        append(&rig.agy_log("theirs"), &agy_asked("deploy the site"));
+        rig.worker.track("agy", Source::Agy { started: long_ago() });
+        assert_eq!(rig.worker.poll().unwrap(), 0, "nothing was typed in this project yet");
+
+        rig.agy_typed("suggest a name for the flag", &project);
+        let log = rig.agy_log("mine");
+        append(&log, &agy_asked("suggest a name for the flag"));
+        append(&log, &agy_replied("`--count-chars`"));
+        assert_eq!(rig.worker.poll().unwrap(), 2);
+        let transcript = rig.transcript();
+        assert_eq!(transcript.matches("## agy session").count(), 1, "{transcript}");
+        assert!(transcript.contains("suggest a name for the flag") && transcript.contains("`--count-chars`"));
+        assert!(!transcript.contains("deploy the site"), "{transcript}");
+
+        // the conversation goes on in the same file
+        rig.agy_typed("and a short form?", &project);
+        append(&log, &agy_asked("and a short form?"));
+        append(&log, &agy_replied("`-c`"));
+        assert_eq!(rig.worker.poll().unwrap(), 2);
+        assert!(rig.state().contains("`-c`"), "{}", rig.state());
+    }
+
+    #[test]
+    fn an_answer_from_agy_is_reported_as_agy_at_work() {
+        // seen 2026-12-04: a refusal read off agy's screen kept it out for
+        // days, although it answered a minute later. Nothing ever said so.
+        let mut rig = rig();
+        let project = rig.paths.project.clone();
+        rig.worker.track("agy", Source::Agy { started: long_ago() });
+        rig.agy_typed("reply with ok", &project);
+        let log = rig.agy_log("mine");
+        append(&log, &agy_asked("reply with ok"));
+        rig.worker.poll().unwrap();
+        assert_eq!(rig.worker.take_signals(), [], "a request alone proves nothing");
+        append(&log, &agy_replied("ok"));
+        append(&log, &agy_replied("and more"));
+        rig.worker.poll().unwrap();
+        assert_eq!(rig.worker.take_signals(), [Signal::Working { agent: "agy".into() }], "said once");
+
+        // A refusal is only ever read off agy's screen, so nothing here
+        // knows of one: every request that is answered says so anew.
+        rig.agy_typed("and again", &project);
+        append(&log, &agy_asked("and again"));
+        append(&log, &agy_replied("ok"));
+        rig.worker.poll().unwrap();
+        assert_eq!(rig.worker.take_signals(), [Signal::Working { agent: "agy".into() }]);
+    }
+
+    #[test]
+    fn an_agy_conversation_begun_before_this_run_is_not_taken_for_it() {
+        let mut rig = rig();
+        let project = rig.paths.project.clone();
+        rig.agy_typed("an old question", &project);
+        append(&rig.agy_log("old"), &agy_asked("an old question"));
+        // the run begins after that was typed
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_400_100);
+        rig.worker.track("agy", Source::Agy { started });
+        assert_eq!(rig.worker.poll().unwrap(), 0);
+        assert_eq!(rig.transcript(), "");
+    }
+
+    #[test]
+    fn a_new_conversation_started_inside_agy_is_followed_in_place_of_the_old_one() {
+        let mut rig = rig();
+        let project = rig.paths.project.clone();
+        rig.worker.track("agy", Source::Agy { started: long_ago() });
+        rig.agy_typed("first question", &project);
+        append(&rig.agy_log("one"), &agy_asked("first question"));
+        rig.worker.poll().unwrap();
+        // the user clears agy's conversation and asks something new
+        rig.agy_typed("second question", &project);
+        append(&rig.agy_log("two"), &agy_asked("second question"));
+        append(&rig.agy_log("two"), &agy_replied("second answer"));
+        assert_eq!(rig.worker.poll().unwrap(), 2);
+        assert!(rig.transcript().contains("second answer"));
+    }
+
+    // ---- the brief -----------------------------------------------------------
+
+    #[test]
+    fn an_agent_can_be_told_what_the_others_said_since_it_last_took_part() {
+        let mut rig = rig();
+        rig.worker.track("claude", Source::Claude { session_id: "b1".into() });
+        let log = rig.claude_log("b1");
+        append(&log, CLAUDE_ASK);
+        append(&log, CLAUDE_REPLY);
+        rig.worker.poll().unwrap();
+        assert_eq!(rig.worker.brief("claude"), None, "claude has seen all of it");
+        let brief = rig.worker.brief("codex").unwrap();
+        assert!(brief.starts_with("User to claude: add rate limiting\nclaude replied: Limiter added."), "{brief}");
+        let record = rig.paths.data_dir.join("transcript.md");
+        assert!(brief.ends_with(&format!("\n\nThe whole record is in {}.", record.display())), "{brief}");
+    }
+
+    #[test]
+    fn the_record_is_named_from_the_project_folder_when_it_is_kept_there() {
+        // The agents run in the project folder, so a path from there is
+        // all they need, and the message carries no folder of the user's.
+        let mut rig = rig();
+        rig.paths.data_dir = rig.paths.project.join(".alb");
+        fs::create_dir_all(&rig.paths.data_dir).unwrap();
+        rig.worker = Worker::new(rig.paths.clone());
+        rig.worker.track("claude", Source::Claude { session_id: "b2".into() });
+        let log = rig.claude_log("b2");
+        append(&log, CLAUDE_ASK);
+        append(&log, CLAUDE_REPLY);
+        rig.worker.poll().unwrap();
+        let brief = rig.worker.brief("codex").unwrap();
+        assert!(brief.ends_with("\n\nThe whole record is in .alb/transcript.md."), "{brief}");
+    }
+
+    #[test]
+    fn the_running_mirror_gives_a_brief_that_includes_what_was_logged_a_moment_ago() {
+        // the mirror looks at the logs once a second; a message sent right
+        // after a reply must still carry that reply
+        let rig = rig();
+        let mirror = Mirror::start(rig.paths.clone(), Duration::from_secs(3600), |_| {});
+        let spec = AgentSpec { name: "codex".into(), command: "codex".into(), args: vec![], env: Default::default() };
+        mirror.agent_starting(&spec, None);
+        let log = rig.codex_log("m1", &rig.paths.project, "2099-01-01T00:00:00Z");
+        append(&log, CODEX_ASK);
+        append(&log, CODEX_REPLY);
+        let brief = mirror.brief("claude").unwrap();
+        assert!(brief.starts_with("User to codex: now write the tests\ncodex replied: Tests written."), "{brief}");
     }
 
     #[test]

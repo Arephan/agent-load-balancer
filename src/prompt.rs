@@ -1,5 +1,5 @@
-//! The ALB prompt bar: a one-line editor, and the rules for what a
-//! submitted line means.
+//! The ALB prompt bar: a small editor for a message of one or more lines,
+//! and the rules for what a submitted message means.
 
 use unicode_width::UnicodeWidthChar;
 
@@ -9,6 +9,22 @@ pub struct PromptLine {
     text: String,
     /// Byte offset of the cursor inside `text`, always on a char boundary.
     cursor: usize,
+    /// The column the up and down arrows are heading for. A run of them
+    /// keeps to it across rows that are too short to reach it.
+    goal: Option<usize>,
+}
+
+/// One row of the prompt bar as it is drawn: the bytes `start..end` of the
+/// text. A long line is wrapped into several rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Columns a character takes in the bar. A tab is drawn as four spaces.
+fn cols(c: char) -> usize {
+    if c == '\t' { 4 } else { c.width().unwrap_or(0) }
 }
 
 impl PromptLine {
@@ -19,41 +35,62 @@ impl PromptLine {
         self.text.is_empty()
     }
     pub fn insert_char(&mut self, c: char) {
+        self.goal = None;
+        let c = if c == '\r' { '\n' } else { c };
         self.text.insert(self.cursor, c);
         self.cursor += c.len_utf8();
     }
+    /// Puts pasted text at the cursor. Every kind of line ending becomes a
+    /// plain new line.
     pub fn insert_str(&mut self, s: &str) {
-        self.text.insert_str(self.cursor, s);
+        self.goal = None;
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        self.text.insert_str(self.cursor, &s);
         self.cursor += s.len();
     }
     pub fn backspace(&mut self) {
+        self.goal = None;
         if let Some(prev) = self.prev_boundary() {
             self.text.replace_range(prev..self.cursor, "");
             self.cursor = prev;
         }
     }
     pub fn delete(&mut self) {
+        self.goal = None;
         if let Some(next) = self.next_boundary() {
             self.text.replace_range(self.cursor..next, "");
         }
     }
     pub fn left(&mut self) {
+        self.goal = None;
         if let Some(prev) = self.prev_boundary() {
             self.cursor = prev;
         }
     }
     pub fn right(&mut self) {
+        self.goal = None;
         if let Some(next) = self.next_boundary() {
             self.cursor = next;
         }
     }
+    /// To the start of the line the cursor is on.
     pub fn home(&mut self) {
-        self.cursor = 0;
+        self.goal = None;
+        self.cursor = self.line_start();
     }
+    /// To the end of the line the cursor is on.
     pub fn end(&mut self) {
-        self.cursor = self.text.len();
+        self.goal = None;
+        self.cursor = self.line_end();
+    }
+    fn line_start(&self) -> usize {
+        self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
+    }
+    fn line_end(&self) -> usize {
+        self.text[self.cursor..].find('\n').map_or(self.text.len(), |i| self.cursor + i)
     }
     pub fn delete_word_back(&mut self) {
+        self.goal = None;
         let before = &self.text[..self.cursor];
         let word_end = before.trim_end().len();
         let start = before[..word_end]
@@ -62,58 +99,148 @@ impl PromptLine {
         self.text.replace_range(start..self.cursor, "");
         self.cursor = start;
     }
+    /// Removes the line up to the cursor. At the start of a line it joins
+    /// the line to the one before.
     pub fn kill_to_start(&mut self) {
-        self.text.replace_range(..self.cursor, "");
-        self.cursor = 0;
+        self.goal = None;
+        let mut start = self.line_start();
+        if start == self.cursor && start > 0 {
+            start -= 1;
+        }
+        self.text.replace_range(start..self.cursor, "");
+        self.cursor = start;
     }
+    /// Removes the rest of the line. At the end of a line it joins the
+    /// next line to this one.
     pub fn kill_to_end(&mut self) {
-        self.text.truncate(self.cursor);
+        self.goal = None;
+        let mut end = self.line_end();
+        if end == self.cursor && end < self.text.len() {
+            end += 1;
+        }
+        self.text.replace_range(self.cursor..end, "");
     }
     pub fn clear(&mut self) {
+        self.goal = None;
         self.text.clear();
         self.cursor = 0;
     }
     /// Replaces the whole line and puts the cursor at the end.
     pub fn set(&mut self, s: &str) {
+        self.goal = None;
         self.text = s.to_string();
         self.cursor = self.text.len();
     }
     /// Returns the text and leaves the line empty.
     pub fn take(&mut self) -> String {
+        self.goal = None;
         self.cursor = 0;
         std::mem::take(&mut self.text)
     }
-    /// The part of the line that fits in `width` columns with the cursor in
-    /// view, and the cursor's column inside that part. Line breaks from a
-    /// paste are shown as `↵`.
-    pub fn view(&self, width: usize) -> (String, usize) {
-        let shown = |c: char| if c == '\n' || c == '\r' { '↵' } else { c };
-        let cols = |c: char| shown(c).width().unwrap_or(0);
-
-        // Drop characters from the left until the text before the cursor,
-        // plus one column for the cursor itself, fits.
-        let before = &self.text[..self.cursor];
-        let mut start = 0;
-        let mut before_cols: usize = before.chars().map(cols).sum();
-        for (i, c) in before.char_indices() {
-            if before_cols < width {
-                break;
+    /// The text as rows no wider than `width` columns. A line breaks
+    /// between words where it can and inside a word where it must.
+    pub fn rows(&self, width: usize) -> Vec<Row> {
+        let width = width.max(1);
+        let mut rows = Vec::new();
+        let mut line_start = 0;
+        for line in self.text.split('\n') {
+            let mut row_start = 0;
+            let mut used = 0;
+            // Just after the last space in this row: where a word begins
+            // that can be moved down whole.
+            let mut word_start = None;
+            for (i, c) in line.char_indices() {
+                let wide = cols(c);
+                if used + wide > width && i > row_start {
+                    let cut = word_start.filter(|at| *at > row_start).unwrap_or(i);
+                    rows.push(Row { start: line_start + row_start, end: line_start + cut });
+                    used = line[cut..i].chars().map(cols).sum();
+                    row_start = cut;
+                    word_start = None;
+                }
+                used += wide;
+                if c == ' ' {
+                    word_start = Some(i + 1);
+                }
             }
-            before_cols -= cols(c);
-            start = i + c.len_utf8();
+            rows.push(Row { start: line_start + row_start, end: line_start + line.len() });
+            line_start += line.len() + 1;
         }
+        rows
+    }
 
+    /// The row the cursor is on and its column there.
+    pub fn cursor_in(&self, rows: &[Row]) -> (usize, usize) {
+        // Where one row ends and the next begins without a line break
+        // between them, the cursor is shown at the start of the next.
+        let row = rows.iter().rposition(|row| row.start <= self.cursor).unwrap_or(0);
+        let start = rows.get(row).map_or(0, |row| row.start);
+        (row, self.text[start..self.cursor].chars().map(cols).sum())
+    }
+
+    /// What a row shows: its text with tabs as spaces.
+    pub fn shown(&self, row: Row) -> String {
         let mut out = String::new();
+        for c in self.text[row.start..row.end].chars() {
+            match c {
+                '\t' => out.push_str("    "),
+                c if c.is_control() => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// Moves the cursor one row up. False when it is on the first row.
+    pub fn up(&mut self, width: usize) -> bool {
+        let rows = self.rows(width);
+        let (row, col) = self.cursor_in(&rows);
+        if row == 0 {
+            return false;
+        }
+        let goal = *self.goal.get_or_insert(col);
+        self.cursor = self.offset_in(&rows, row - 1, goal);
+        true
+    }
+
+    /// Moves the cursor one row down. False when it is on the last row.
+    pub fn down(&mut self, width: usize) -> bool {
+        let rows = self.rows(width);
+        let (row, col) = self.cursor_in(&rows);
+        if row + 1 >= rows.len() {
+            return false;
+        }
+        let goal = *self.goal.get_or_insert(col);
+        self.cursor = self.offset_in(&rows, row + 1, goal);
+        true
+    }
+
+    /// The place in `rows[row]` nearest to column `col`.
+    fn offset_in(&self, rows: &[Row], row: usize, col: usize) -> usize {
+        let Row { start, end } = rows[row];
         let mut used = 0;
-        for c in self.text[start..].chars() {
-            let w = cols(c);
-            if used + w > width {
+        let mut at = start;
+        let mut last = start;
+        for (i, c) in self.text[start..end].char_indices() {
+            if used + cols(c) > col {
                 break;
             }
-            out.push(shown(c));
-            used += w;
+            used += cols(c);
+            last = start + i;
+            at = start + i + c.len_utf8();
         }
-        (out, before_cols)
+        // A wrapped row ends where the next one begins, and that place is
+        // drawn on the next row. Stay on this one.
+        let wrapped = rows.get(row + 1).is_some_and(|next| next.start == end);
+        if wrapped && at == end && end > start { last } else { at }
+    }
+
+    /// The word being typed when the message so far is one word that
+    /// begins with `/` or `@`, with the cursor at its end: a name alb can
+    /// list matches for and complete.
+    pub fn naming(&self) -> Option<&str> {
+        let one_word = !self.text.contains(char::is_whitespace) && self.cursor == self.text.len();
+        (one_word && self.text.starts_with(['/', '@'])).then_some(self.text.as_str())
     }
 
     fn prev_boundary(&self) -> Option<usize> {
@@ -143,6 +270,8 @@ pub enum Submission {
     },
     /// Show another tab. Holds an agent name or a 1-based tab number.
     SwitchTab(String),
+    /// `/tab` on its own: show the next tab.
+    NextTab,
     Quit,
     Restart,
     Help,
@@ -150,6 +279,8 @@ pub enum Submission {
     Mouse(Option<bool>),
     /// `/pin <agent>`: send every task there until `/unpin`.
     Pin(String),
+    /// `/pin` on its own: pin the agent on screen.
+    PinHere,
     Unpin,
     /// `/usage`: show the usage dashboard.
     Usage,
@@ -164,6 +295,41 @@ pub enum Submission {
     Loops,
     /// A command that belongs to ALB but arrives in a later stage.
     NotYet(&'static str),
+}
+
+/// alb's own commands and what each does, in the order they are listed
+/// while one is being typed.
+pub const COMMANDS: [(&str, &str); 10] = [
+    ("/usage", "how much of each subscription is used"),
+    ("/tab", "the next tab, or /tab <name>"),
+    ("/pin", "stay with this agent, or /pin <name>"),
+    ("/unpin", "let alb choose the agent again"),
+    ("/loop", "/loop every 10m: <task> runs it on a timer"),
+    ("/loops", "the background loops"),
+    ("/mouse", "mouse on or off"),
+    ("/restart", "start this tab's agent again"),
+    ("/help", "keys and commands"),
+    ("/quit", "leave alb"),
+];
+
+/// True when a message is a command for a CLI and not for alb to route: one
+/// word after a slash, or a line for its shell. A file path dropped into
+/// the bar begins with a slash too, and is ordinary text.
+pub fn is_cli_command(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    is_shell_line(text) || first.strip_prefix('/').is_some_and(|name| !name.is_empty() && !name.contains('/'))
+}
+
+/// True when a message is a line for a CLI's shell mode: it begins with
+/// an exclamation mark and something follows.
+pub fn is_shell_line(text: &str) -> bool {
+    text.trim_start().strip_prefix('!').is_some_and(|command| !command.trim().is_empty())
+}
+
+/// True when a line that begins with a slash is one of alb's own commands.
+pub fn is_own_command(input: &str, agents: &[String], models: &[String]) -> bool {
+    input.trim_start().starts_with('/')
+        && !matches!(parse_submission(input, agents, models), Submission::Task { .. } | Submission::Empty)
 }
 
 /// Seconds in an interval written like `10m`, `2h`, `30s` or `5 min`.
@@ -215,8 +381,9 @@ pub fn parse_submission(input: &str, agents: &[String], models: &[String]) -> Su
             "quit" | "q" | "exit" => return Submission::Quit,
             "restart" => return Submission::Restart,
             "help" | "?" => return Submission::Help,
-            "tab" | "pin" if rest.is_empty() => return Submission::Help,
+            "tab" if rest.is_empty() => return Submission::NextTab,
             "tab" => return Submission::SwitchTab(rest.to_lowercase()),
+            "pin" if rest.is_empty() => return Submission::PinHere,
             "pin" => return Submission::Pin(rest.to_lowercase()),
             "unpin" => return Submission::Unpin,
             "mouse" => {
@@ -347,25 +514,135 @@ mod tests {
         assert_eq!(p.text(), "new text!");
     }
 
+    fn row_texts(p: &PromptLine, width: usize) -> Vec<String> {
+        p.rows(width).into_iter().map(|row| p.shown(row)).collect()
+    }
+
     #[test]
-    fn view_counts_wide_characters_as_two_columns() {
+    fn a_short_message_is_one_row_with_the_cursor_after_it() {
         let p = typed("한글a");
-        assert_eq!(p.view(20), ("한글a".to_string(), 5));
+        let rows = p.rows(20);
+        assert_eq!(row_texts(&p, 20), ["한글a"]);
+        assert_eq!(p.cursor_in(&rows), (0, 5), "wide characters take two columns");
     }
 
     #[test]
-    fn view_scrolls_to_keep_the_cursor_visible() {
-        let p = typed("0123456789");
-        let (shown, col) = p.view(5);
-        assert_eq!(shown, "6789");
-        assert_eq!(col, 4);
+    fn a_long_message_wraps_between_words() {
+        let p = typed("fix the flaky test in the parser");
+        assert_eq!(row_texts(&p, 12), ["fix the ", "flaky test ", "in the ", "parser"]);
+        assert_eq!(p.cursor_in(&p.rows(12)), (3, 6));
     }
 
     #[test]
-    fn view_shows_pasted_line_breaks_as_a_symbol() {
+    fn a_word_longer_than_the_bar_is_cut() {
+        let p = typed("0123456789abc");
+        assert_eq!(row_texts(&p, 5), ["01234", "56789", "abc"]);
+    }
+
+    #[test]
+    fn a_new_line_starts_a_new_row() {
         let mut p = PromptLine::default();
-        p.insert_str("a\nb");
-        assert_eq!(p.view(20), ("a↵b".to_string(), 3));
+        p.insert_str("first\nsecond\n\nlast");
+        assert_eq!(row_texts(&p, 20), ["first", "second", "", "last"]);
+        assert_eq!(p.cursor_in(&p.rows(20)), (3, 4));
+    }
+
+    #[test]
+    fn pasted_line_endings_of_any_kind_become_new_lines() {
+        let mut p = PromptLine::default();
+        p.insert_str("a\r\nb\rc");
+        assert_eq!(p.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn a_tab_is_shown_as_spaces_and_kept_in_the_text() {
+        let mut p = PromptLine::default();
+        p.insert_str("a\tb");
+        assert_eq!(row_texts(&p, 20), ["a    b"]);
+        assert_eq!(p.cursor_in(&p.rows(20)), (0, 6));
+        assert_eq!(p.text(), "a\tb");
+    }
+
+    #[test]
+    fn up_and_down_move_between_rows_and_say_when_there_is_none() {
+        let mut p = PromptLine::default();
+        p.insert_str("abcdef\nxy\n12345");
+        assert!(p.up(20));
+        assert_eq!(p.cursor_in(&p.rows(20)), (1, 2), "a shorter row puts the cursor at its end");
+        assert!(p.up(20));
+        assert_eq!(p.cursor_in(&p.rows(20)), (0, 5), "and the next row that is long enough gets the column back");
+        assert!(!p.up(20), "already on the first row");
+        assert!(p.down(20));
+        assert!(p.down(20));
+        assert!(!p.down(20), "already on the last row");
+        p.insert_char('!');
+        assert_eq!(p.text(), "abcdef\nxy\n12345!");
+    }
+
+    #[test]
+    fn a_run_of_up_and_down_keeps_to_its_column_across_short_rows() {
+        let mut p = PromptLine::default();
+        p.insert_str("a long first line\n\nthe third line here");
+        assert!(p.up(40));
+        assert!(p.up(40));
+        assert_eq!(p.cursor_in(&p.rows(40)), (0, 17), "the empty row in between did not pull the cursor left");
+        assert!(p.down(40));
+        assert!(p.down(40));
+        assert_eq!(p.cursor_in(&p.rows(40)), (2, 19));
+        p.left();
+        p.up(40);
+        p.up(40);
+        assert_eq!(p.cursor_in(&p.rows(40)), (0, 17), "a new run starts from where the cursor is");
+    }
+
+    #[test]
+    fn up_and_down_work_inside_a_wrapped_line() {
+        let mut p = typed("0123456789abc");
+        assert!(p.up(5));
+        assert_eq!(p.cursor_in(&p.rows(5)), (1, 3));
+        assert!(p.up(5));
+        assert_eq!(p.cursor_in(&p.rows(5)), (0, 3));
+        p.insert_char('X');
+        assert_eq!(p.text(), "012X3456789abc");
+    }
+
+    #[test]
+    fn home_and_end_stay_on_the_line_the_cursor_is_on() {
+        let mut p = PromptLine::default();
+        p.insert_str("one\ntwo");
+        p.home();
+        p.insert_char('>');
+        p.end();
+        p.insert_char('<');
+        assert_eq!(p.text(), "one\n>two<");
+        p.up(20);
+        p.home();
+        p.insert_char('[');
+        assert_eq!(p.text(), "[one\n>two<");
+    }
+
+    #[test]
+    fn killing_a_line_leaves_the_other_lines() {
+        let mut p = PromptLine::default();
+        p.insert_str("one\ntwo");
+        p.kill_to_start();
+        assert_eq!(p.text(), "one\n");
+        p.kill_to_start();
+        assert_eq!(p.text(), "one", "at the start of a line it joins the line before");
+        p.home();
+        p.kill_to_end();
+        assert_eq!(p.text(), "");
+    }
+
+    #[test]
+    fn a_name_being_typed_is_one_word_that_begins_with_a_slash_or_an_at() {
+        assert_eq!(typed("/us").naming(), Some("/us"));
+        assert_eq!(typed("@co").naming(), Some("@co"));
+        assert_eq!(typed("/pin codex").naming(), None);
+        assert_eq!(typed("fix it").naming(), None);
+        let mut p = typed("/us");
+        p.left();
+        assert_eq!(p.naming(), None, "only with the cursor at the end");
     }
 
     #[test]
@@ -467,7 +744,47 @@ mod tests {
     fn pin_and_unpin() {
         assert_eq!(parse_submission("/pin Codex", &agents(), &models()), Submission::Pin("codex".into()));
         assert_eq!(parse_submission("/unpin", &agents(), &models()), Submission::Unpin);
-        assert_eq!(parse_submission("/pin", &agents(), &models()), Submission::Help);
+        assert_eq!(parse_submission("/pin", &agents(), &models()), Submission::PinHere);
+    }
+
+    #[test]
+    fn tab_on_its_own_shows_the_next_tab() {
+        assert_eq!(parse_submission("/tab", &agents(), &models()), Submission::NextTab);
+    }
+
+    #[test]
+    fn a_line_for_the_shell_of_a_cli_is_its_own_too() {
+        assert!(is_cli_command("!ls -la"));
+        assert!(is_cli_command("! git status"));
+        assert!(is_shell_line("!ls -la") && is_shell_line("  ! git status"));
+        assert!(!is_cli_command("!") && !is_shell_line("! "));
+        assert!(!is_shell_line("/compact") && !is_shell_line("wow! that worked"));
+    }
+
+    #[test]
+    fn a_file_path_is_not_a_command() {
+        assert!(is_cli_command("/compact"));
+        assert!(is_cli_command("/model sonnet"));
+        assert!(is_cli_command("/tools:exec list flags"));
+        assert!(!is_cli_command("/Users/me/Desktop/shot.png what is wrong here"));
+        assert!(!is_cli_command("/tmp/x"));
+        assert!(!is_cli_command("/"));
+        assert!(!is_cli_command("fix /tmp/x"));
+    }
+
+    #[test]
+    fn alb_knows_its_own_commands_from_a_clis() {
+        let own = |text: &str| is_own_command(text, &agents(), &models());
+        for line in ["/usage", "/tab", "/tab codex", "/pin", "/unpin", "/loops", "/loop", "/help", "/quit", "/mouse"] {
+            assert!(own(line), "{line}");
+        }
+        for line in ["/compact", "/model sonnet", "/usag", "usage", "@codex /usage", ""] {
+            assert!(!own(line), "{line}");
+        }
+        // every command in the list shown to the user is one alb runs itself
+        for (name, _) in COMMANDS {
+            assert!(own(name), "{name}");
+        }
     }
 
     #[test]

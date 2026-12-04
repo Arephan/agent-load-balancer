@@ -98,6 +98,11 @@ pub fn copy_to_system_clipboard(text: &str) {
 /// the quota tracker. Everything else in the input is dropped, not stored.
 pub fn save_status_usage(status_json: &str, file: &std::path::Path) -> std::io::Result<()> {
     let status: serde_json::Value = serde_json::from_str(status_json).map_err(std::io::Error::other)?;
+    // A session that has not had a reply yet reports no figures. The last
+    // reading of another session still holds, so it is left in place.
+    if !status["rate_limits"].as_object().is_some_and(|limits| !limits.is_empty()) {
+        return Ok(());
+    }
     let kept = serde_json::json!({ "rate_limits": status["rate_limits"] });
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder)?;
@@ -190,6 +195,25 @@ mod tests {
         let usage = crate::transcript::claude_usage(&saved, "claude").expect("usage can be read back");
         assert!(matches!(usage, crate::quota::Signal::Usage { windows, .. } if windows[0].used_percent == 12.0));
         assert!(save_status_usage("not json", &file).is_err());
+    }
+
+    #[test]
+    fn a_status_without_usage_figures_does_not_wipe_the_ones_already_saved() {
+        // seen 2026-12-04: a session that had just started reported no
+        // figures yet, and the last good reading was replaced by nothing
+        let dir = crate::workspace::testdir::TestDir::new("statusline");
+        let file = dir.path().join("claude-usage.json");
+        let known = r#"{"rate_limits":{"seven_day":{"used_percentage":57,"resets_at":1900000000}}}"#;
+        save_status_usage(known, &file).unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        for nothing in [r#"{"model":{"id":"m"}}"#, r#"{"rate_limits":null}"#, r#"{"rate_limits":{}}"#] {
+            save_status_usage(nothing, &file).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), saved, "after {nothing}");
+        }
+        // and with nothing saved before, nothing is written
+        let fresh = dir.path().join("fresh.json");
+        save_status_usage(r#"{"model":{"id":"m"}}"#, &fresh).unwrap();
+        assert!(!fresh.exists());
     }
 
     #[test]

@@ -14,17 +14,20 @@ use ratatui::layout::{Position, Rect};
 
 use crate::checkpoint::snapshot;
 use crate::config::{AgentKind, AgentSpec, Config};
+use crate::history::History;
 use crate::keys::{KeyModes, MouseEncoding, encode_key, encode_mouse, encode_paste};
 use crate::limits::screen_signal;
 use crate::pane::{Pane, PaneEvent, SpawnSpec};
-use crate::prompt::{PromptLine, Submission, Target, parse_submission};
-use crate::quota::{Health, Quotas, Signal};
-use crate::ready::input_ready;
-use crate::router::{Ask, Candidate, Decision, Router, TaskType};
+use crate::prompt::{
+    COMMANDS, PromptLine, Submission, Target, is_cli_command, is_own_command, is_shell_line, parse_submission,
+};
+use crate::quota::{Health, Pace, Quotas, Signal, Standing};
+use crate::ready::{input_ready, model_family, shows_message, still_shows_message};
+use crate::router::{Ask, Candidate, Decision, Router, Stay, TaskType};
 use crate::talk::Talk;
 use crate::term::{Emulator, HostColors};
 use crate::transcript::{MOVED_NOTE, PLAN_NOTE};
-use crate::ui::{self, Body, Selection, TabMark, TabView, View};
+use crate::ui::{self, Body, Selection, TabMark, TabNote, TabView, Usage, View};
 
 /// Everything that can happen to the app.
 pub enum AppEvent {
@@ -51,6 +54,13 @@ pub trait SessionWatch: Send {
     fn has_conversation(&self, _spec: &AgentSpec, _session_id: &str) -> Option<bool> {
         None
     }
+
+    /// What `reader` has not seen of the conversation the other agents
+    /// held, for a message that is about to be handed to it. `None` when
+    /// there is nothing to tell or nothing is known.
+    fn brief(&self, _reader: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Where typing goes.
@@ -74,6 +84,9 @@ pub struct Env {
     pub repo_root: Option<PathBuf>,
     /// Where quota state is kept between runs.
     pub state_file: Option<PathBuf>,
+    /// Where the messages typed into the prompt bar are kept between runs,
+    /// for the up arrow. `None`: they are remembered until alb closes.
+    pub history_file: Option<PathBuf>,
 }
 
 /// How long alb waits for things. Tests shorten these.
@@ -103,6 +116,12 @@ pub struct Timing {
     /// How long an agent must draw without a break to count as at work,
     /// which keeps its conversation going. A redraw is over much sooner.
     pub working_for: Duration,
+    /// How long after an arrow key went to the agent the up arrow still
+    /// follows it there: a list of the agent's is being walked.
+    pub arrows_stay: Duration,
+    /// How long after Enter the agent's box is looked at again. A message
+    /// that is still in it was not taken, and Enter is pressed once more.
+    pub enter_again: Duration,
 }
 
 impl Default for Timing {
@@ -116,6 +135,8 @@ impl Default for Timing {
             ask_stuck: Duration::from_millis(1500),
             conversation_idle: Duration::from_secs(15 * 60),
             working_for: Duration::from_secs(2),
+            arrows_stay: Duration::from_secs(30),
+            enter_again: Duration::from_millis(700),
         }
     }
 }
@@ -242,6 +263,9 @@ enum Step {
     WaitReady,
     Paste(String),
     Enter,
+    /// Look at the box again after Enter. The message, and how often Enter
+    /// was pressed for it.
+    Taken(String, u8),
 }
 
 /// A plan an agent is writing, or one waiting for the user's yes or no.
@@ -295,6 +319,26 @@ fn headless_command(spec: &AgentSpec, model: Option<&str>, task: &str) -> Option
 /// Words a CLI prints when a subscription limit stops a headless run.
 const LIMIT_WORDS: [&str; 5] =
     ["You've hit your", "usage limit", "quota reached", "exhausted your quota", "Usage limit reached"];
+
+/// Where a message would go: worked out without sending anything, so the
+/// status line can say it while the message is still being typed.
+struct Routed {
+    task: TaskType,
+    decision: Decision,
+    /// The agent the conversation is with, when the message leaves it.
+    from: Option<String>,
+}
+
+/// How a tab will run what the router chose for it.
+struct Fit {
+    /// The agent and the model that will really run.
+    shown: String,
+    /// Why that is not the model the router chose, when it is not.
+    kept: Option<String>,
+    /// The model the program is restarted on, and whether its conversation
+    /// comes along.
+    change: Option<(String, bool)>,
+}
 
 /// A task about to be moved off an agent that can no longer run it.
 struct Handoff {
@@ -388,6 +432,18 @@ struct Tab {
     notice_seen: Option<String>,
     /// Earliest moment for the next step, so keys are not sent in a burst.
     not_before: Option<Instant>,
+    /// What alb pasted into the input box and has not pressed Enter for
+    /// yet, and when.
+    pasted: Option<(String, Instant)>,
+    /// The box went away between the paste and the Enter, so the Enter
+    /// was never pressed.
+    box_lost: bool,
+    /// The last thing alb typed here was a command of the CLI's own or a
+    /// line for its shell: not a task another agent could carry on.
+    own_command: bool,
+    /// Enter was pressed as often as alb will press it and the message is
+    /// still in the agent's box.
+    unsent: bool,
     /// Since when the input box has been showing without a break.
     ready_since: Option<Instant>,
     last_output: Option<Instant>,
@@ -397,6 +453,13 @@ struct Tab {
     seen_ready: bool,
     /// Whether the conversation in this session is still going.
     talk: Talk,
+    /// At work at the last look. When that ends out of view, the tab says so.
+    was_working: bool,
+    /// Finished a piece of work while another tab was on screen, and has
+    /// not been looked at since.
+    finished_unseen: bool,
+    /// What the tab line said about this agent at the last look.
+    note: TabNote,
 }
 
 impl Tab {
@@ -426,13 +489,35 @@ struct Notice {
 enum Hotkey {
     TogglePrompt,
     Tab(usize),
+    /// The tab this many places to the right; -1 is the one to the left.
+    Cycle(isize),
     /// Pages to scroll back: 1 is older, -1 is newer.
     Scroll(isize),
 }
 
+/// A page of alb's own that covers the agent's screen until a key closes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Panel {
+    Usage,
+    Loops,
+    Help,
+}
+
+/// A command being typed straight into the agent after a slash, so that
+/// the CLI's own menu shows what there is to choose from.
+struct Slash {
+    /// What was typed, the slash included.
+    typed: String,
+    /// False once a key went to the agent whose effect on its input box
+    /// alb cannot know: an arrow or a tab in its menu, a paste, a click.
+    known: bool,
+}
+
 /// Keys alb keeps for itself whichever part has focus. Chosen so that none
 /// of them is a key claude, codex or agy uses. Function keys are not on the
-/// list for that reason: codex opens its warnings with F2.
+/// list for that reason: codex opens its warnings with F2. Shift with the
+/// left and right arrows needs no setting in the terminal, which alt with
+/// a digit does on a Mac.
 fn hotkey(key: &KeyEvent, tabs: usize) -> Option<Hotkey> {
     let mods = key.modifiers;
     match key.code {
@@ -443,14 +528,14 @@ fn hotkey(key: &KeyEvent, tabs: usize) -> Option<Hotkey> {
             let index = c as usize - '1' as usize;
             (index < tabs).then_some(Hotkey::Tab(index))
         }
+        KeyCode::Left if mods == KeyModifiers::SHIFT && tabs > 1 => Some(Hotkey::Cycle(-1)),
+        KeyCode::Right if mods == KeyModifiers::SHIFT && tabs > 1 => Some(Hotkey::Cycle(1)),
         KeyCode::PageUp if mods == KeyModifiers::SHIFT => Some(Hotkey::Scroll(1)),
         KeyCode::PageDown if mods == KeyModifiers::SHIFT => Some(Hotkey::Scroll(-1)),
         _ => None,
     }
 }
 
-const HELP: &str = "ctrl+\\ prompt bar · tab there: next agent · @agent or @model before a task · /pin <agent> /unpin · /usage · /loop every 10m: <task> · shift+pgup/pgdn scroll · /quit /restart /tab /mouse";
-const HELP_AUTO: &str = "type and Enter: alb picks agent and model · ctrl+\\ one message straight to the agent · @agent or @model first · /pin <agent> /unpin · /usage · /loop every 10m: <task> · alt+1-9 tabs · shift+pgup/pgdn scroll · /quit /restart /tab /mouse";
 const WHEEL_LINES: isize = 3;
 /// How long a half-drawn frame is held back before it is shown anyway.
 const SYNC_PATIENCE: Duration = Duration::from_millis(150);
@@ -499,14 +584,26 @@ pub struct App {
     handoff: Option<Handoff>,
     /// Agents that were out of quota at the last look, to say when one returns.
     cooling: Vec<String>,
-    /// The usage dashboard is covering the agent's screen.
-    dashboard: bool,
+    /// A page of alb's own is covering the agent's screen.
+    panel: Option<Panel>,
+    /// How many lines of that page have been scrolled past.
+    panel_scroll: usize,
     /// How many tasks alb has sent to each agent since it started.
     sent: Vec<(String, u32)>,
     jobs: Vec<Job>,
     jobs_started: u32,
-    /// The list of loops is covering the agent's screen.
-    loops_panel: bool,
+    /// Messages sent from the prompt bar earlier, for the up arrow.
+    history: History,
+    /// A CLI command being typed straight into the agent after a slash.
+    slash: Option<Slash>,
+    /// When an arrow key last went from the bar to the agent, with no
+    /// other key pressed since: a list of the agent's is being walked.
+    agent_arrow_at: Option<Instant>,
+    /// The down arrow has just come back out of the earlier messages to
+    /// the empty bar. One more press is one too many, and stays here.
+    history_left: bool,
+    /// The prompt bar as it was last drawn, every row of it, for clicks.
+    prompt_area: Rect,
     /// Whether the cursor was in the prompt bar at the last look, to
     /// redraw when a question from the agent takes the keys or gives
     /// them back.
@@ -524,7 +621,7 @@ fn trace(dir: &std::path::Path, agent: &str, bytes: &[u8]) {
 impl App {
     /// Starts the first agent. `cols` and `rows` are the terminal size.
     pub fn new(cfg: Config, cols: u16, rows: u16, env: Env, tx: SyncSender<AppEvent>) -> App {
-        let Env { colors, cwd, plans_dir, watch, repo_root, state_file } = env;
+        let Env { colors, cwd, plans_dir, watch, repo_root, state_file, history_file } = env;
         let quotas = state_file.as_deref().map(Quotas::load).unwrap_or_default();
         let tabs = cfg
             .agents
@@ -546,11 +643,18 @@ impl App {
                 last_task: None,
                 notice_seen: None,
                 not_before: None,
+                pasted: None,
+                box_lost: false,
+                own_command: false,
+                unsent: false,
                 ready_since: None,
                 last_output: None,
                 box_gone_since: None,
                 seen_ready: false,
                 talk: Talk::default(),
+                was_working: false,
+                finished_unseen: false,
+                note: TabNote::Quiet,
             })
             .collect();
         let mut app = App {
@@ -566,11 +670,16 @@ impl App {
             repo_root,
             handoff: None,
             cooling: Vec::new(),
-            dashboard: false,
+            panel: None,
+            panel_scroll: 0,
             sent: Vec::new(),
             jobs: Vec::new(),
             jobs_started: 0,
-            loops_panel: false,
+            history: History::load(history_file),
+            slash: None,
+            agent_arrow_at: None,
+            history_left: false,
+            prompt_area: Rect::default(),
             bar_had_cursor: false,
             cfg,
             tabs,
@@ -657,7 +766,47 @@ impl App {
         changed |= self.check_plan(now);
         changed |= self.check_quota(now);
         changed |= self.run_due_loops(now);
+        changed |= self.note_tabs(now);
         changed
+    }
+
+    /// Keeps the marks on the tab line true: which agents out of view are
+    /// at work, which have finished, which are asking something.
+    fn note_tabs(&mut self, now: Instant) -> bool {
+        let working_for = self.timing.working_for;
+        let active = self.active;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let working = tab.running() && tab.used && tab.talk.working(now, working_for);
+            if tab.was_working && !working && index != active {
+                tab.finished_unseen = true;
+            }
+            tab.was_working = working;
+        }
+        let mut changed = false;
+        for index in 0..self.tabs.len() {
+            let note = self.tab_note(index, now);
+            if self.tabs[index].note != note {
+                self.tabs[index].note = note;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// What the tab line says about an agent that is not on screen.
+    fn tab_note(&self, index: usize, now: Instant) -> TabNote {
+        let Some(tab) = self.tabs.get(index).filter(|tab| tab.running() && index != self.active) else {
+            return TabNote::Quiet;
+        };
+        if readable(tab.spec.kind()) && self.asking_at_tab(tab).is_some_and(|at| now >= at) {
+            TabNote::Asking
+        } else if tab.was_working {
+            TabNote::Working
+        } else if tab.finished_unseen {
+            TabNote::Finished
+        } else {
+            TabNote::Quiet
+        }
     }
 
     /// When `tick` next has something to do.
@@ -677,6 +826,23 @@ impl App {
             // A screen without an input box that is about to count as a
             // question: the keys change hands then.
             .chain(self.asking_at().filter(|at| self.auto_tab() && *at > Instant::now()))
+            // The same for an agent out of view: its tab says it is asking.
+            .chain(
+                self.tabs
+                    .iter()
+                    .filter(|tab| tab.running() && tab.note != TabNote::Asking && readable(tab.spec.kind()))
+                    .filter_map(|tab| self.asking_at_tab(tab))
+                    .filter(|at| *at > Instant::now()),
+            )
+            // An agent out of view that is at work: the moment its work
+            // counts as done if it stays silent, when its tab says so.
+            .chain(
+                self.tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, tab)| *index != self.active && tab.was_working)
+                    .filter_map(|(_, tab)| tab.talk.working_until(self.timing.working_for)),
+            )
             // An agent coming back from a limit.
             .chain(
                 self.quotas
@@ -688,28 +854,41 @@ impl App {
 
     pub fn view(&self) -> View<'_> {
         let now = epoch_now();
-        // One figure per subscription: how full its fullest window is.
-        let figure = |key: &str| match (self.quotas.health(key, now), self.quotas.used_percent(key, now)) {
-            (Health::Cooling, _) => Some("out".to_string()),
-            (_, Some(used)) => Some(format!("{used}%")),
-            _ => None,
+        // One figure per subscription: how full its fullest window is. One
+        // that is refused until a reset is full, whatever its figures said.
+        let figure = |key: &str, label: String, kind: AgentKind| {
+            let standing = self.quotas.standing(key, now);
+            let used = match standing {
+                Standing::Out => 100,
+                Standing::Fine | Standing::Early => self.quotas.used_percent(key, now)?,
+            };
+            Some(Usage { kind, label, used, standing })
         };
-        let mut usage: Vec<String> = Vec::new();
-        for tab in &self.tabs {
-            let name = &tab.spec.name;
-            usage.extend(figure(name).map(|shown| format!("{name} {shown}")));
-            let mut shown_already: Vec<String> = Vec::new();
+        let mut usage: Vec<Usage> = Vec::new();
+        let mut on_screen: Vec<Usage> = Vec::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let before = usage.len();
+            let (name, kind) = (&tab.spec.name, tab.spec.kind());
+            usage.extend(figure(name, name.clone(), kind));
+            let mut shown_already: Vec<(u8, Standing)> = Vec::new();
             for family in self.quotas.families(name) {
                 // Families that share one allowance report the same figure.
-                if let Some(shown) = figure(&format!("{name}:{family}"))
-                    && !shown_already.contains(&shown)
+                if let Some(item) = figure(&format!("{name}:{family}"), format!("{name} {family}"), kind)
+                    && !shown_already.contains(&(item.used, item.standing))
                 {
-                    usage.push(format!("{name} {family} {shown}"));
-                    shown_already.push(shown);
+                    shown_already.push((item.used, item.standing));
+                    usage.push(item);
                 }
             }
+            if index == self.active {
+                on_screen = usage[before..].to_vec();
+            }
         }
-        let usage = usage.join(" · ");
+        // Every subscription when there is room for that, else the one in use.
+        let mut usage = vec![usage, on_screen];
+        usage.retain(|wording| !wording.is_empty());
+        usage.dedup();
+        let instant = Instant::now();
         let tabs = self
             .tabs
             .iter()
@@ -719,10 +898,13 @@ impl App {
                     Some(model) => format!("{}·{model}", tab.spec.name),
                     None => tab.spec.name.clone(),
                 },
+                agent: tab.spec.name.clone(),
+                kind: tab.spec.kind(),
                 mark: if i == self.active { TabMark::Active } else { TabMark::Idle },
                 running: tab.running(),
                 attention: tab.attention,
                 health: self.tab_health(tab, now),
+                note: self.tab_note(i, instant),
             })
             .collect();
 
@@ -737,23 +919,37 @@ impl App {
                 status_is_notice: false,
                 hint: String::new(),
                 usage,
+                light: self.light_host(),
                 placeholder: String::new(),
             };
         };
         let name = &tab.spec.name;
 
         let auto = self.auto_tab();
-        let bar_has_cursor = self.bar_has_cursor(Instant::now());
+        let bar_has_cursor = self.bar_has_cursor(instant);
         let plan_waits = self.plan_question().is_some();
         let plan_question = self.handoff_notice().or_else(|| self.plan_question());
         let asking = plan_question.is_some();
+        // While a name is typed after a slash or an at sign, the bottom
+        // line lists what there is to choose from.
+        let choices = match &self.slash {
+            Some(slash) => Some(self.slash_hint(slash)),
+            None if self.focus == Focus::Prompt => self.prompt.naming().and_then(|word| self.naming_hint(word)),
+            None => None,
+        };
+        // With a message in the bar, the line says what Enter will do with
+        // it. The last choice, shown otherwise, is about a message long sent.
+        let preview = if bar_has_cursor && self.panel.is_none() { self.preview() } else { None };
         let (status, status_is_notice) = match (&self.notice, plan_question, &tab.state) {
             (_, Some(question), _) if self.handoff.is_some() => (question, true),
             (Some(notice), ..) => (notice.text.clone(), true),
             (None, Some(question), _) => (question, true),
+            (None, None, _) if choices.is_some() => (choices.unwrap_or_default(), false),
+            (None, None, _) if preview.is_some() => (preview.unwrap_or_default(), false),
             (None, None, TabState::Running) => match (tab.emu.scrollback_offset(), &tab.why) {
                 (0, Some(why)) => (format!("› {why}"), false),
-                (0, None) if auto => ("› alb picks the agent and model for each message".to_string(), false),
+                // Nothing sent yet: what the bar understands besides a message.
+                (0, None) if auto => ("› / commands · @ an agent or model · ↑ earlier messages".to_string(), false),
                 (0, None) => (format!("› {name} · your pick (ctrl+\\ lets alb choose)"), false),
                 (back, _) => (format!("↑ {back} lines back · shift+pgdn or any key returns"), false),
             },
@@ -769,22 +965,39 @@ impl App {
             (Focus::Agent, true, _) => "ctrl+\\ to answer".to_string(),
             (Focus::Prompt, true, true) => "enter build · esc stop".to_string(),
             (Focus::Prompt, true, false) => "enter build · n stop · e edit".to_string(),
-            (Focus::Prompt, false, true) => format!("ctrl+\\ straight to {name}"),
+            (Focus::Prompt, false, true) => format!("/help · ctrl+\\ straight to {name}"),
             (Focus::Prompt, false, false) => "enter send · tab next agent · esc back".to_string(),
         };
+        // A page of alb's own is up. The next key is for the page.
+        let page_scrolls = self.panel.map(|panel| self.panel_view(panel).1 > 0);
+        let hint = if page_scrolls.is_some() { String::new() } else { hint };
         // What an empty prompt bar says: where typing goes right now.
+        // A message alb has not typed into the agent yet: it is on its way.
+        // Once Enter is pressed alb only looks at the box again.
+        let typing = tab.steps.front().is_some_and(|step| !matches!(step, Step::Taken(..)));
+        let on_its_way = tab.task_text.as_deref().filter(|text| typing && !text.is_empty());
         let placeholder = match (auto, self.focus) {
+            _ if page_scrolls == Some(true) => "↑ ↓ scroll · any other key closes this page".to_string(),
+            _ if page_scrolls == Some(false) => "any key closes this page".to_string(),
             (true, Focus::Prompt) if !bar_has_cursor => format!("{name} is asking · your keys go to it"),
             (true, Focus::Prompt) if plan_waits => "type what to change in the plan".to_string(),
-            (true, Focus::Prompt) => "type here · alb picks the agent and model".to_string(),
+            (true, Focus::Prompt) if on_its_way.is_some() => {
+                let text: String = on_its_way.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+                let short: String = text.chars().take(48).collect();
+                let cut = if short.len() < text.len() { "…" } else { "" };
+                format!("→ {name}: {short}{cut} · waiting for its input box")
+            }
+            (true, Focus::Prompt) => "type a message · alb picks the agent and model".to_string(),
+            (true, Focus::Agent) if self.slash.is_some() => {
+                format!("↑ {name}'s own commands · Enter runs one · Esc cancels")
+            }
             (true, Focus::Agent) => format!("typing goes straight to {name} · Enter or ctrl+\\ returns to alb"),
             (false, Focus::Agent) => "ctrl+\\ to type a new task".to_string(),
             (false, Focus::Prompt) => String::new(),
         };
-        let body = match &tab.state {
-            _ if self.dashboard => Body::Panel(self.usage_report(now)),
-            _ if self.loops_panel => Body::Panel(self.loops_report()),
-            TabState::Failed(reason) => Body::Message(format!(
+        let body = match (&tab.state, self.panel) {
+            (_, Some(panel)) => Body::Panel(self.panel_view(panel).0),
+            (TabState::Failed(reason), None) => Body::Message(format!(
                 "{name} could not start\n{reason}\n\nCheck that it is installed and on your PATH,\nor change its command in ~/.alb/config.toml"
             )),
             _ => Body::Screen(tab.emu.screen()),
@@ -800,14 +1013,193 @@ impl App {
             status_is_notice,
             hint,
             usage,
+            light: self.light_host(),
             placeholder,
         }
+    }
+
+    /// True when the terminal alb runs in has a light background.
+    fn light_host(&self) -> bool {
+        // How bright the background looks, out of 255.
+        let bright =
+            |(r, g, b): (u8, u8, u8)| (2126 * u32::from(r) + 7152 * u32::from(g) + 722 * u32::from(b)) / 10_000;
+        self.colors.bg.is_some_and(|background| bright(background) > 140)
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
         let drawn = ui::draw(frame, &self.view());
         self.tab_hitboxes = drawn.tab_hitboxes;
+        self.prompt_area = drawn.areas.prompt;
         self.sync_host_chrome();
+    }
+
+    // ---- pages of alb's own ------------------------------------------------
+
+    /// The lines of a page that are on screen, and how many lines it can
+    /// be scrolled down at most.
+    fn panel_view(&self, panel: Panel) -> (Vec<String>, usize) {
+        let lines = match panel {
+            Panel::Usage => self.usage_report(epoch_now()),
+            Panel::Loops => self.loops_report(),
+            Panel::Help => self.help_report(),
+        };
+        let room = usize::from(self.pane_size().0);
+        let furthest = lines.len().saturating_sub(room);
+        let top = self.panel_scroll.min(furthest);
+        let mut shown: Vec<String> = lines.into_iter().skip(top).take(room).collect();
+        if top < furthest
+            && let Some(last) = shown.last_mut()
+        {
+            *last = "↓ more · the arrows and the wheel scroll · any other key closes".to_string();
+        }
+        (shown, furthest)
+    }
+
+    fn open_panel(&mut self, panel: Panel) {
+        self.panel = Some(panel);
+        self.panel_scroll = 0;
+    }
+
+    /// Scrolls the page on screen by `lines`; a negative number goes back up.
+    fn scroll_panel(&mut self, lines: isize) {
+        let Some(panel) = self.panel else { return };
+        let furthest = self.panel_view(panel).1;
+        let from = self.panel_scroll.min(furthest) as isize;
+        self.panel_scroll = from.saturating_add(lines).clamp(0, furthest as isize) as usize;
+    }
+
+    /// Keys and commands, short enough for a screen of 24 rows. A taller
+    /// screen gets an empty line between the parts.
+    fn help_report(&self) -> Vec<String> {
+        let send: &[(&str, &str)] = if self.cfg.auto {
+            &[
+                ("type, Enter", "alb picks the agent and model, shown as you type"),
+                ("@codex fix the test", "one task for that agent or model · tab completes"),
+                ("/pin · /unpin", "stay with one agent · let alb choose again"),
+                ("/loop every 10m: …", "repeat a task in the background · /loops lists them"),
+                ("shift+enter", "a new line (also alt+enter and ctrl+j)"),
+                ("↑ ↓", "your earlier messages"),
+            ]
+        } else {
+            &[
+                ("ctrl+\\", "to alb's prompt bar and back"),
+                ("type there, Enter", "alb picks the agent and model, shown as you type"),
+                ("@codex fix the test", "one task for that agent or model · tab completes"),
+                ("/pin · /unpin", "stay with one agent · let alb choose again"),
+                ("/loop every 10m: …", "repeat a task in the background · /loops lists them"),
+                ("↑ ↓ · shift+enter", "earlier messages · a new line"),
+            ]
+        };
+        let agent: &[(&str, &str)] = if self.cfg.auto {
+            &[
+                ("/ · !ls", "its own menu of commands · a line for its shell"),
+                ("ctrl+\\", "type one message straight into it"),
+                ("esc, shift+tab, ← →", "go to it, as in the CLI itself"),
+            ]
+        } else {
+            &[("typing", "goes straight to it"), ("tab in the empty bar", "the next agent")]
+        };
+        let around: &[(&str, &str)] = &[
+            ("shift+← shift+→", "the tab to the left or right (or click it)"),
+            ("alt+1 to 9, /tab", "jump to a tab"),
+            ("shift+pgup, pgdn", "scroll, and so does the mouse wheel"),
+            ("/usage, ctrl+u", "what is used, where it is heading, who gets a new task"),
+            ("● ○ ↻ ? ✓", "on screen, not, working, asking you, finished"),
+            ("◐ ✗", "out of quota, needs a login"),
+            ("/mouse · /restart", "mouse on or off · start this tab's agent again"),
+            ("/quit, ctrl+c twice", "leave alb"),
+        ];
+        let parts = [("Send a message", send), ("The agent on screen", agent), ("Look around", around)];
+        // The bar says how the page is closed, so no line is spent on it:
+        // as it is, the page just fits a terminal of 24 rows.
+        let rows: usize = 1 + parts.iter().map(|(_, rows)| 1 + rows.len()).sum::<usize>();
+        let roomy = usize::from(self.pane_size().0) >= rows + parts.len();
+        let mut lines = vec![concat!("alb ", env!("CARGO_PKG_VERSION"), " · keys and commands").to_string()];
+        for (title, rows) in parts {
+            if roomy {
+                lines.push(String::new());
+            }
+            lines.push(title.to_string());
+            lines.extend(rows.iter().map(|(keys, what)| format!("  {keys:<22}{what}")));
+        }
+        lines
+    }
+
+    /// What the bottom line says while the first word of a message is
+    /// typed in the bar and begins with a slash or an at sign.
+    fn naming_hint(&self, word: &str) -> Option<String> {
+        let name = &self.tabs.get(self.active)?.spec.name;
+        if word.starts_with('/') {
+            if let Some((command, what)) = COMMANDS.iter().find(|(command, _)| *command == word) {
+                return Some(format!("{command}: {what}"));
+            }
+            let own: Vec<&str> = COMMANDS.iter().map(|(command, _)| *command).filter(|c| c.starts_with(word)).collect();
+            return Some(if own.is_empty() {
+                format!("{word} goes to {name} as its own command")
+            } else {
+                format!("alb's own: {} · anything else goes to {name}", own.join(" "))
+            });
+        }
+        let typed = word.strip_prefix('@')?.to_lowercase();
+        let (agents, models) = self.names();
+        if agents.contains(&typed) {
+            return Some(format!("@{typed} <task> sends one task to {typed} · Enter alone shows its tab"));
+        }
+        if models.contains(&typed) {
+            return Some(format!("@{typed} <task> runs one task on {typed}"));
+        }
+        let list = |names: &[String]| {
+            names.iter().filter(|name| name.starts_with(&typed)).map(|name| format!("@{name}")).collect::<Vec<_>>()
+        };
+        match (list(&agents), list(&models)) {
+            (agents, models) if agents.is_empty() && models.is_empty() => None,
+            (agents, models) if models.is_empty() => Some(format!("agents: {} · tab completes", agents.join(" "))),
+            (agents, models) if agents.is_empty() => Some(format!("models: {} · tab completes", models.join(" "))),
+            (agents, models) => {
+                Some(format!("agents: {} · models: {} · tab completes", agents.join(" "), models.join(" ")))
+            }
+        }
+    }
+
+    /// The same while a command is typed straight into the agent.
+    fn slash_hint(&self, slash: &Slash) -> String {
+        let name = self.tabs.get(self.active).map_or("the agent", |tab| tab.spec.name.as_str());
+        let typed = slash.typed.as_str();
+        if !slash.known {
+            return format!("{name}'s own command · Enter runs it there · ctrl+\\ back to alb");
+        }
+        if self.is_own(typed) {
+            let command = typed.split_whitespace().next().unwrap_or(typed);
+            return format!("Enter runs alb's {command} · tab first for {name}'s own");
+        }
+        let own: Vec<&str> = if typed.contains(char::is_whitespace) {
+            Vec::new()
+        } else {
+            COMMANDS.iter().map(|(command, _)| *command).filter(|c| c.starts_with(typed)).collect()
+        };
+        match own.len() {
+            0 => format!("{name}'s own command · Enter runs it there · Esc cancels"),
+            all if all == COMMANDS.len() => format!("alb's own: {}", own.join(" ")),
+            _ => format!("alb's own: {} · the rest are {name}'s", own.join(" ")),
+        }
+    }
+
+    /// The agents' names and the model names that can follow an at sign.
+    fn names(&self) -> (Vec<String>, Vec<String>) {
+        let agents: Vec<String> = self.tabs.iter().map(|tab| tab.spec.name.clone()).collect();
+        let models = self.router.model_aliases(&agents);
+        (agents, models)
+    }
+
+    /// True when a line is one of alb's own commands.
+    fn is_own(&self, line: &str) -> bool {
+        let (agents, models) = self.names();
+        is_own_command(line, &agents, &models)
+    }
+
+    /// Columns the prompt bar has for the message.
+    fn bar_width(&self) -> usize {
+        ui::prompt_text_width(self.size.0)
     }
 
     /// Keeps the outer terminal's window title and cursor shape in step with
@@ -910,7 +1302,14 @@ impl App {
     /// The moment from which the agent on screen counts as asking the user
     /// something: it has drawn, and its input box is not there.
     fn asking_at(&self) -> Option<Instant> {
-        let tab = self.tabs.get(self.active).filter(|tab| tab.running())?;
+        self.asking_at_tab(self.tabs.get(self.active)?)
+    }
+
+    /// The same for any tab.
+    fn asking_at_tab(&self, tab: &Tab) -> Option<Instant> {
+        if !tab.running() {
+            return None;
+        }
         let gone = tab.box_gone_since? + self.timing.ask_settle;
         if tab.seen_ready {
             Some(gone)
@@ -954,7 +1353,19 @@ impl App {
             KeyCode::Char(_) if !ctrl && !alt => false,
             // Quit, the usage panel, clearing the line.
             KeyCode::Char('c' | 'd' | 'u') if ctrl => false,
+            // Earlier messages come back into the bar. The CLI's own
+            // history would land in its input box, where the next message
+            // alb types would be added to it. The exception is a list of
+            // the agent's that the arrows are already walking.
+            KeyCode::Up if key.modifiers.is_empty() => empty && !self.history.browsing() && self.arrows_with_agent(now),
+            KeyCode::Down if key.modifiers.is_empty() && (!empty || self.history.browsing() || self.history_left) => {
+                false
+            }
+            // Finishing a name typed after a slash or an at sign.
+            KeyCode::Tab if key.modifiers.is_empty() && !self.completions().is_empty() => false,
             _ if empty => true,
+            // A new line in the message.
+            KeyCode::Char('j') if ctrl => false,
             KeyCode::Enter
             | KeyCode::Backspace
             | KeyCode::Delete
@@ -965,6 +1376,12 @@ impl App {
             KeyCode::Char('a' | 'e' | 'k' | 'w') if ctrl => false,
             _ => true,
         }
+    }
+
+    /// True while the arrow keys are walking something of the agent's: one
+    /// of them went to it a moment ago and no other key was pressed since.
+    fn arrows_with_agent(&self, now: Instant) -> bool {
+        self.agent_arrow_at.is_some_and(|at| now.saturating_duration_since(at) < self.timing.arrows_stay)
     }
 
     // ---- agents ----------------------------------------------------------
@@ -994,6 +1411,9 @@ impl App {
         // Whatever was queued for the old process is not for the new one.
         tab.steps.clear();
         tab.not_before = None;
+        tab.pasted = None;
+        tab.box_lost = false;
+        tab.unsent = false;
         tab.ready_since = None;
         tab.last_output = None;
         tab.box_gone_since = None;
@@ -1057,6 +1477,15 @@ impl App {
             return;
         }
         if index != self.active {
+            // A command half typed into the agent on screen is taken back.
+            self.cancel_slash();
+            self.agent_arrow_at = None;
+            // Whether the agent being left is at work is looked at afresh:
+            // what it finished in plain sight is no news later.
+            let (now, working_for) = (Instant::now(), self.timing.working_for);
+            if let Some(left) = self.tabs.get_mut(self.active) {
+                left.was_working = left.running() && left.used && left.talk.working(now, working_for);
+            }
             self.report_focus(self.active, false);
             self.active = index;
             self.selection = None;
@@ -1064,6 +1493,7 @@ impl App {
             self.report_focus(index, true);
         }
         self.tabs[index].attention = false;
+        self.tabs[index].finished_unseen = false;
         if matches!(self.tabs[index].state, TabState::NotStarted) {
             self.start(index);
         }
@@ -1135,6 +1565,9 @@ impl App {
             PaneEvent::Exited { code } => {
                 tab.pane = None;
                 tab.state = TabState::Exited(code);
+                if on_screen && self.slash.take().is_some() {
+                    self.focus = Focus::Prompt;
+                }
             }
         }
     }
@@ -1161,10 +1594,24 @@ impl App {
         self.selection = None;
         let quit_was_armed = self.quit_armed_until.take();
 
-        // Any key puts the dashboard away, and that is all it does.
-        if self.dashboard || self.loops_panel {
-            self.dashboard = false;
-            self.loops_panel = false;
+        // A page of alb's own is up. The arrows scroll one that is taller
+        // than the screen; any other key puts it away, and that is all
+        // the key does.
+        if let Some(panel) = self.panel {
+            let page = isize::try_from(self.pane_size().0.max(2) - 1).unwrap_or(1);
+            let lines = match key.code {
+                KeyCode::Up => Some(-1),
+                KeyCode::Down => Some(1),
+                KeyCode::PageUp => Some(-page),
+                KeyCode::PageDown => Some(page),
+                KeyCode::Home => Some(isize::MIN),
+                KeyCode::End => Some(isize::MAX),
+                _ => None,
+            };
+            match lines {
+                Some(lines) if self.panel_view(panel).1 > 0 => self.scroll_panel(lines),
+                _ => self.panel = None,
+            }
             return;
         }
 
@@ -1179,6 +1626,8 @@ impl App {
 
         if let Some(hotkey) = hotkey(&key, self.tabs.len()) {
             match hotkey {
+                // Out of a command begun with a slash, it takes that back.
+                Hotkey::TogglePrompt if self.slash.is_some() => self.cancel_slash(),
                 Hotkey::TogglePrompt => {
                     self.focus = match self.focus {
                         Focus::Agent => Focus::Prompt,
@@ -1186,17 +1635,37 @@ impl App {
                     };
                 }
                 Hotkey::Tab(index) => self.show_tab(index),
+                Hotkey::Cycle(step) => self.cycle_tab(step),
                 Hotkey::Scroll(pages) => self.page(pages),
             }
             return;
         }
         let auto = self.auto_tab();
+        // A slash in the empty bar is the start of one of the CLI's own
+        // commands. The keys go straight to the agent from here, so its
+        // menu comes up and lists them, as it does without alb.
+        if auto && self.slash_may_start(&key, Instant::now()) {
+            self.slash = Some(Slash { typed: String::new(), known: true });
+            self.focus = Focus::Agent;
+            self.notice = None;
+        }
+        if self.slash.is_some() && self.slash_key(&key) {
+            return;
+        }
+        let now = Instant::now();
+        let arrow = key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right);
+        if !arrow {
+            // Any other key ends a walk through a list, alb's or the agent's.
+            self.agent_arrow_at = None;
+            self.history_left = false;
+        }
         // ctrl+c twice means "get me out". While one of the CLIs has the
         // keys, its own answer to the second press is to exit, which
         // leaves alb open on a dead tab. So the first press goes to the
         // CLI as always, and a second one right after it is alb's.
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let with_agent = self.focus == Focus::Agent || self.key_is_for_agent(&key, Instant::now());
+        let with_agent = self.focus == Focus::Agent || self.key_is_for_agent(&key, now);
         if auto && with_agent && ctrl && matches!(key.code, KeyCode::Char('c' | 'd')) {
             if quit_was_armed.is_some() {
                 self.should_quit = true;
@@ -1213,10 +1682,129 @@ impl App {
                 // into the agent. After it, typing goes through alb again.
                 if auto && key.code == KeyCode::Enter && key.modifiers.is_empty() {
                     self.focus = Focus::Prompt;
+                    self.slash = None;
                 }
             }
-            Focus::Prompt if auto && self.key_is_for_agent(&key, Instant::now()) => self.key_to_agent(key),
-            Focus::Prompt => self.key_to_prompt(key, quit_was_armed.is_some()),
+            Focus::Prompt if auto && self.key_is_for_agent(&key, now) => {
+                if arrow {
+                    self.agent_arrow_at = Some(now);
+                }
+                self.key_to_agent(key);
+            }
+            Focus::Prompt => {
+                self.agent_arrow_at = None;
+                self.key_to_prompt(key, quit_was_armed.is_some());
+            }
+        }
+    }
+
+    /// True when this key is a slash that begins a command of the CLI's
+    /// own: typed into the empty bar, with the agent at its input box and
+    /// nothing of alb's on the way to it.
+    fn slash_may_start(&self, key: &KeyEvent, now: Instant) -> bool {
+        key.code == KeyCode::Char('/')
+            && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && self.slash.is_none()
+            && self.focus == Focus::Prompt
+            && self.prompt.is_empty()
+            && self.bar_has_cursor(now)
+            && !self.plan_waits()
+            && self.handoff.is_none()
+            && self.tabs.get(self.active).is_some_and(|tab| {
+                tab.running() && tab.steps.is_empty() && input_ready(tab.spec.kind(), tab.emu.screen())
+            })
+    }
+
+    /// A key pressed while a command is typed straight into the agent.
+    /// Returns true when alb has dealt with it and the agent must not get
+    /// it. alb follows what is typed for two reasons: to take it back out
+    /// of the agent's input box on Esc, and to run the command itself when
+    /// it turns out to be one of alb's own.
+    fn slash_key(&mut self, key: &KeyEvent) -> bool {
+        let Some(slash) = self.slash.as_mut() else { return false };
+        let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Char(c) if plain => {
+                slash.typed.push(c);
+                if slash.known && slash.typed != "/" && !is_cli_command(&slash.typed) {
+                    // A second slash in the word: this is a file path, the
+                    // start of a message for alb to route. What the agent
+                    // has of it comes back to the bar.
+                    let line = slash.typed.clone();
+                    slash.typed.pop();
+                    self.cancel_slash();
+                    self.prompt.set(&line);
+                    return true;
+                }
+                false
+            }
+            // ctrl+c clears what is being typed, as it does in the bar and
+            // in the CLIs. When alb cannot clear it, the agent does.
+            KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                if slash.known {
+                    self.cancel_slash();
+                } else {
+                    // Passed on while the command still counts as being
+                    // typed, so that it says nothing to the agent.
+                    self.key_to_agent(*key);
+                    self.slash = None;
+                    self.focus = self.home();
+                }
+                true
+            }
+            KeyCode::Backspace if key.modifiers.is_empty() && slash.known => {
+                slash.typed.pop();
+                if slash.typed.is_empty() {
+                    // The slash itself is gone: nothing was begun after all.
+                    self.key_to_agent(*key);
+                    self.slash = None;
+                    self.focus = self.home();
+                    return true;
+                }
+                false
+            }
+            KeyCode::Enter if key.modifiers.is_empty() && slash.known => {
+                let line = slash.typed.clone();
+                if self.is_own(&line) {
+                    self.cancel_slash();
+                    self.prompt.set(&line);
+                    self.submit();
+                    return true;
+                }
+                self.history.push(&line);
+                false
+            }
+            KeyCode::Esc if slash.known => {
+                self.cancel_slash();
+                true
+            }
+            KeyCode::Esc => {
+                // alb no longer knows what is in the agent's input box, so
+                // it cannot empty it. The agent gets the Esc for its menu,
+                // and the keys stay with it for whatever is left there.
+                self.key_to_agent(*key);
+                self.slash = None;
+                true
+            }
+            KeyCode::Enter if key.modifiers.is_empty() => false,
+            _ => {
+                slash.known = false;
+                false
+            }
+        }
+    }
+
+    /// Takes what was typed after a slash back out of the agent's input
+    /// box, as far as alb knows it, and gives the keys back to the bar.
+    fn cancel_slash(&mut self) {
+        let Some(slash) = self.slash.take() else { return };
+        self.focus = self.home();
+        let Some(tab) = self.tabs.get(self.active).filter(|tab| tab.running()) else { return };
+        let backspace = encode_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), KeyModes::default());
+        if slash.known
+            && let Some(backspace) = backspace
+        {
+            tab.write(backspace.repeat(slash.typed.chars().count()));
         }
     }
 
@@ -1234,7 +1822,9 @@ impl App {
         self.last_agent_key = Some(Instant::now());
         // Keys the prompt bar passes on (Esc, arrows, shift+tab) say nothing
         // to the agent. Typing into it does, and so does Enter.
-        if self.focus == Focus::Agent || key.code == KeyCode::Enter {
+        // Nor does a command still being typed after a slash: it may be
+        // taken back.
+        if (self.focus == Focus::Agent && self.slash.is_none()) || key.code == KeyCode::Enter {
             tab.used = true;
             tab.talk.said(Instant::now());
         }
@@ -1290,11 +1880,20 @@ impl App {
             return;
         }
 
+        // The arrows walk through earlier messages. Any other key means the
+        // one on show is being edited or sent, and the walk is over.
+        if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            self.history.stop();
+        }
         match key.code {
             // As in the CLIs: a new line in the message, not "send".
             KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => self.prompt.insert_char('\n'),
+            KeyCode::Char('j') if ctrl => self.prompt.insert_char('\n'),
             KeyCode::Enter => self.submit(),
             KeyCode::Esc => self.focus = Focus::Agent,
+            KeyCode::Up => self.bar_up(),
+            KeyCode::Down => self.bar_down(),
+            KeyCode::Tab if key.modifiers.is_empty() && self.complete_name() => {}
             KeyCode::Tab | KeyCode::BackTab => {
                 let back = key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
                 self.cycle_tab(if back { -1 } else { 1 });
@@ -1316,7 +1915,7 @@ impl App {
             KeyCode::Char('a') if ctrl => self.prompt.home(),
             KeyCode::Char('e') if ctrl => self.prompt.end(),
             // Clears the line when there is one; opens the dashboard when not.
-            KeyCode::Char('u') if ctrl && self.prompt.is_empty() => self.dashboard = true,
+            KeyCode::Char('u') if ctrl && self.prompt.is_empty() => self.open_panel(Panel::Usage),
             KeyCode::Char('u') if ctrl => self.prompt.kill_to_start(),
             KeyCode::Char('k') if ctrl => self.prompt.kill_to_end(),
             KeyCode::Char('w') if ctrl => self.prompt.delete_word_back(),
@@ -1330,11 +1929,94 @@ impl App {
             KeyCode::End => self.prompt.end(),
             _ => {}
         }
+        // A list of names to choose from is worth more than an old notice.
+        if self.prompt.naming().is_some() && key.code != KeyCode::Enter {
+            self.notice = None;
+        }
+    }
+
+    /// The up arrow in the bar: a row up inside a message of several rows,
+    /// and from its first row to the message sent before.
+    fn bar_up(&mut self) {
+        if self.prompt.up(self.bar_width()) {
+            return;
+        }
+        let draft = self.prompt.text().to_string();
+        match self.history.older(&draft).map(str::to_string) {
+            Some(earlier) => self.prompt.set(&earlier),
+            None if !self.history.browsing() => self.notify("no earlier messages yet", Duration::from_secs(3)),
+            None => {}
+        }
+    }
+
+    /// The down arrow: a row down, and from the last row to the message
+    /// sent after the one on show, ending with what was being typed.
+    fn bar_down(&mut self) {
+        if self.prompt.down(self.bar_width()) {
+            return;
+        }
+        if std::mem::take(&mut self.history_left) {
+            // One press too many on the way back out of the earlier
+            // messages. Passed on to the agent it would make the next up
+            // arrow the agent's as well.
+            return;
+        }
+        if let Some(later) = self.history.newer() {
+            self.prompt.set(&later);
+            self.history_left = !self.history.browsing() && self.prompt.is_empty();
+        }
+    }
+
+    /// The names that finish the word being typed after a slash or an at
+    /// sign: alb's commands, the agents and the models.
+    fn completions(&self) -> Vec<String> {
+        let Some(word) = self.prompt.naming() else { return Vec::new() };
+        if word.starts_with('/') {
+            return COMMANDS.iter().map(|(command, _)| command.to_string()).filter(|c| c.starts_with(word)).collect();
+        }
+        let typed = word[1..].to_lowercase();
+        let (agents, models) = self.names();
+        let mut found: Vec<String> = agents
+            .iter()
+            .chain(&models)
+            .filter(|name| name.starts_with(&typed))
+            .map(|name| format!("@{name}"))
+            .collect();
+        found.dedup();
+        found
+    }
+
+    /// Tab in the bar: finishes the name being typed, or as much of it as
+    /// every match agrees on. False when there is no name to finish.
+    fn complete_name(&mut self) -> bool {
+        let matches = self.completions();
+        let Some(first) = matches.first() else { return false };
+        let finished = if matches.len() == 1 {
+            format!("{first} ")
+        } else {
+            let mut common = first.clone();
+            for other in &matches[1..] {
+                let same = common.chars().zip(other.chars()).take_while(|(a, b)| a == b).count();
+                common = common.chars().take(same).collect();
+            }
+            common
+        };
+        if finished.chars().count() > self.prompt.text().chars().count() {
+            self.prompt.set(&finished);
+        }
+        true
     }
 
     fn on_paste(&mut self, text: &str) {
         self.selection = None;
+        if self.panel.is_some() {
+            return;
+        }
+        if let Some(slash) = &mut self.slash {
+            slash.known = false;
+        }
         if self.bar_has_cursor(Instant::now()) {
+            self.history.stop();
             self.prompt.insert_str(text);
         } else if let Some(tab) = self.tabs.get_mut(self.active)
             && tab.running()
@@ -1355,7 +2037,15 @@ impl App {
     fn submit(&mut self) {
         let names: Vec<String> = self.tabs.iter().map(|t| t.spec.name.clone()).collect();
         let models = self.router.model_aliases(&names);
-        match parse_submission(self.prompt.text(), &names, &models) {
+        let line = self.prompt.text().to_string();
+        let submission = parse_submission(&line, &names, &models);
+        // What the up arrow brings back: messages, and a loop, which is
+        // long to type. alb's other commands are one short word each, and
+        // the last of them before a restart is always /quit.
+        if matches!(submission, Submission::Task { .. } | Submission::Loop { .. }) {
+            self.history.push(&line);
+        }
+        match submission {
             Submission::Empty => self.focus = self.home(),
             Submission::Task { target, text } => self.dispatch(target, text),
             Submission::Pin(name) => {
@@ -1365,8 +2055,25 @@ impl App {
                     self.prompt.clear();
                     self.focus = self.home();
                 } else {
-                    self.notify(format!("no agent called {name}"), Duration::from_secs(4));
+                    self.notify(
+                        format!("no agent called {name} · there is {}", names.join(", ")),
+                        Duration::from_secs(5),
+                    );
                 }
+            }
+            Submission::PinHere => match names.get(self.active).cloned() {
+                Some(name) => {
+                    self.notify(format!("pinned to {name} · /unpin lets alb choose again"), Duration::from_secs(5));
+                    self.pin = Some(name);
+                    self.prompt.clear();
+                    self.focus = self.home();
+                }
+                None => self.notify("there is no agent to pin", Duration::from_secs(4)),
+            },
+            Submission::NextTab => {
+                self.prompt.clear();
+                self.cycle_tab(1);
+                self.focus = self.home();
             }
             Submission::Loop { every_secs, task } => self.add_loop(every_secs, task),
             Submission::LoopStop(id) => match self.jobs.iter().position(|job| job.id == id) {
@@ -1381,12 +2088,12 @@ impl App {
                 None => self.notify(format!("no loop called {id} · /loops lists them"), Duration::from_secs(5)),
             },
             Submission::Loops => {
-                self.loops_panel = true;
+                self.open_panel(Panel::Loops);
                 self.prompt.clear();
                 self.focus = self.home();
             }
             Submission::Usage => {
-                self.dashboard = true;
+                self.open_panel(Panel::Usage);
                 self.prompt.clear();
                 self.focus = self.home();
             }
@@ -1408,7 +2115,10 @@ impl App {
                         self.prompt.clear();
                         self.focus = self.home();
                     }
-                    None => self.notify(format!("no agent called {which}"), Duration::from_secs(4)),
+                    None => self.notify(
+                        format!("no agent called {which} · there is {}", names.join(", ")),
+                        Duration::from_secs(5),
+                    ),
                 }
             }
             Submission::Quit => self.should_quit = true,
@@ -1422,7 +2132,8 @@ impl App {
             Submission::Help => {
                 self.prompt.clear();
                 self.focus = self.home();
-                self.notify(if self.cfg.auto { HELP_AUTO } else { HELP }, Duration::from_secs(15));
+                self.notice = None;
+                self.open_panel(Panel::Help);
             }
             Submission::Mouse(wanted) => {
                 self.mouse = wanted.unwrap_or(!self.mouse);
@@ -1447,20 +2158,38 @@ impl App {
         match self.tabs.iter().find(|tab| tab.spec.name == candidate.agent) {
             None => Some("is not configured".into()),
             Some(tab) if matches!(tab.state, TabState::Failed(_)) => Some("could not start".to_string()),
-            Some(tab) => self.quotas.unavailable(&candidate.agent, now).or_else(|| {
-                let family = family_key(tab.spec.kind(), &candidate.agent, candidate.model.as_deref())?;
-                self.quotas.unavailable(&family, now)
-            }),
+            Some(tab) => {
+                let family = family_key(tab.spec.kind(), &candidate.agent, candidate.model.as_deref());
+                // A refusal filed under the agent itself came from a model
+                // alb could not name. It was not a family whose own figures
+                // show quota left.
+                let spared = self.quotas.health(&candidate.agent, now) == Health::Cooling
+                    && family.as_deref().is_some_and(|family| self.quotas.has_room(family, now));
+                let whole = if spared { None } else { self.quotas.unavailable(&candidate.agent, now) };
+                whole.or_else(|| {
+                    let family = family?;
+                    let reason = self.quotas.unavailable(&family, now)?;
+                    // Only this family of the agent's models is out: say
+                    // which, or it reads as if the whole agent were.
+                    let models = family.split_once(':').map_or("", |(_, models)| models);
+                    Some(reason.replace("is out of quota", &format!("is out of {models} quota")))
+                })
+            }
         }
     }
 
-    /// The share of quota a choice has left, from 0 to 1.
-    fn remaining(&self, candidate: &Candidate) -> f32 {
+    /// How a choice's quota stands against the clock.
+    fn pace(&self, candidate: &Candidate) -> Pace {
         let now = epoch_now();
-        let whole = self.quotas.remaining(&candidate.agent, now);
+        let whole = self.quotas.pace(&candidate.agent, now);
         let kind = self.tabs.iter().find(|tab| tab.spec.name == candidate.agent).map(|tab| tab.spec.kind());
         match kind.and_then(|kind| family_key(kind, &candidate.agent, candidate.model.as_deref())) {
-            Some(family) => whole.min(self.quotas.remaining(&family, now)),
+            // Counted per family of models: the family's figures are the
+            // ones that say anything, unless the whole agent is worse off.
+            Some(family) => {
+                let part = self.quotas.pace(&family, now);
+                if whole.words.is_none() || part.spare < whole.spare { part } else { whole }
+            }
             None => whole,
         }
     }
@@ -1551,7 +2280,7 @@ impl App {
                 TaskType::Loop,
                 Ask::default(),
                 |candidate| self.loop_unavailable(candidate),
-                |candidate| self.remaining(candidate),
+                |candidate| self.pace(candidate),
             );
             let command = choice.as_ref().and_then(|decision| {
                 let spec = &self.tabs.iter().find(|tab| tab.spec.name == decision.candidate.agent)?.spec;
@@ -1670,13 +2399,19 @@ impl App {
         let now = epoch_now();
         // A limit or usage figure belongs to the family of models the agent
         // was running when it was reported. A lost login affects them all.
+        // On a model alb did not choose, the agent's own status line says
+        // which family it is: without that, one refusal would take all of
+        // the agent's models out. Only a family the agent itself reported
+        // figures for counts, since other lines can have the same shape.
         let family = match &signal {
             Signal::LoginNeeded { .. } => None,
-            _ => self
-                .tabs
-                .iter()
-                .find(|tab| tab.spec.name == signal.agent())
-                .and_then(|tab| family_key(tab.spec.kind(), &tab.spec.name, tab.model.as_deref())),
+            _ => self.tabs.iter().find(|tab| tab.spec.name == signal.agent()).and_then(|tab| {
+                let (kind, name) = (tab.spec.kind(), &tab.spec.name);
+                family_key(kind, name, tab.model.as_deref()).or_else(|| {
+                    let shown = model_family(kind, tab.emu.screen())?;
+                    self.quotas.families(name).contains(&shown).then(|| format!("{name}:{shown}"))
+                })
+            }),
         };
         let filed = family.map_or_else(|| signal.clone(), |family| signal.readdressed(family));
         if self.quotas.apply(&filed, now)
@@ -1712,12 +2447,13 @@ impl App {
     fn usage_report(&self, now: u64) -> Vec<String> {
         const LABEL: usize = 14;
         let mut lines = vec!["Usage".to_string(), String::new()];
-        let mut section = |label: String, rows: Vec<String>| {
+        fn rows_under(lines: &mut Vec<String>, label: String, rows: Vec<String>) {
             for (i, row) in rows.iter().enumerate() {
                 let label = if i == 0 { label.as_str() } else { "" };
                 lines.push(format!("{label:<LABEL$}{row}"));
             }
-        };
+        }
+        let mut section = |label: String, rows: Vec<String>| rows_under(&mut lines, label, rows);
         for tab in &self.tabs {
             let name = &tab.spec.name;
             let own = self.quotas.report(name, now);
@@ -1739,6 +2475,21 @@ impl App {
                 section(format!("{name} {family}"), rows);
             }
         }
+        // What the figures above mean for the next message: the choice the
+        // router would make this moment for each kind of work.
+        let choices: Vec<String> = [TaskType::Build, TaskType::Plan, TaskType::Routine]
+            .into_iter()
+            .map(|task| {
+                let ask = Ask { pin: self.pin.as_deref(), ..Ask::default() };
+                match self.router.choose(task, ask, |c| self.unavailable(c), |c| self.pace(c)) {
+                    Some(decision) => format!("{} → {} ({})", task.label(), decision.candidate.label(), decision.why),
+                    None => format!("{} → no agent can take it right now", task.label()),
+                }
+            })
+            .collect();
+        lines.push(String::new());
+        rows_under(&mut lines, "A new task".to_string(), choices);
+        lines.push("A message in a conversation stays with its agent while that agent can run.".to_string());
         lines.push(String::new());
         lines.push(if self.sent.is_empty() {
             "No tasks sent since alb started.".to_string()
@@ -1778,6 +2529,13 @@ impl App {
             return;
         }
         let long = Duration::from_secs(20);
+        if self.tabs[index].own_command {
+            self.notify(
+                format!("⚠ {agent} {reason} · that was a command of its own, so nothing was handed over"),
+                long,
+            );
+            return;
+        }
         if self.pin.as_deref() == Some(agent) {
             self.notify(
                 format!("⚠ {agent} {reason} · pinned to {agent}, so nothing was moved · /unpin lets alb move it"),
@@ -1805,7 +2563,7 @@ impl App {
         let task = tab.last_task.as_deref().map_or(TaskType::Build, |text| self.router.classify(text));
         let ask = Ask { pin: self.pin.as_deref(), ..Ask::default() };
         self.router
-            .choose(task, ask, |choice| self.unavailable(choice), |choice| self.remaining(choice))
+            .choose(task, ask, |choice| self.unavailable(choice), |choice| self.pace(choice))
             .filter(|decision| decision.candidate.agent != tab.spec.name)
     }
 
@@ -1844,34 +2602,40 @@ impl App {
         }
         decision.why = why;
 
-        let state = self.state_file();
+        // What was asked leads, as in any other message, and alb's note
+        // follows: the record of the conversation then shows the request
+        // and not the note.
         let reason = if handoff.reason == "hit its limit" { "hit its usage limit" } else { "lost its sign-in" };
-        let mut typed = format!("You are taking over from another coding agent ({from}), which {reason}. ");
-        typed.push_str(&match &state {
-            Some(file) => format!(
-                "First read {} for where the work stands, and check git status and git diff for changes already made. ",
-                file.display()
-            ),
-            None => "First check git status and git diff for changes already made. ".to_string(),
+        let lead = request.clone().unwrap_or_else(|| "Carry on with the last request.".to_string());
+        let so_far = self.catch_up(&decision.candidate.agent).unwrap_or_else(|| match self.state_file() {
+            Some(file) => format!("First read {} for where the work stands.", file.display()),
+            None => "Nothing is known here of what was said before.".to_string(),
         });
-        typed.push_str(&match (&request, &state) {
-            (Some(request), _) => format!("Then carry on with this request: {request}"),
-            (None, Some(_)) => "Then carry on with the latest request in that file.".to_string(),
-            (None, None) => "Then say what you found and wait for instructions.".to_string(),
-        });
+        let typed = format!(
+            "{lead}\n\n{MOVED_NOTE} ({from}), which {reason} part-way through. You are taking over. {so_far} \
+             It may have stopped in the middle of a change: check git status and git diff for what it had already done.)"
+        );
         self.send_task(&decision, "handoff", typed, request.unwrap_or_default());
     }
 
     /// A task from the prompt bar: decide who gets it, then hand it over.
     fn dispatch(&mut self, target: Option<Target>, text: String) {
         // A CLI's own command (/compact, /model ...) is for the agent on
-        // screen. It is not a task and is not routed.
-        if target.is_none() && text.starts_with('/') {
-            let index = self.active;
-            if !self.tabs.get(index).is_some_and(Tab::running) {
+        // screen. It is not a task and is not routed. Nor is a line for its
+        // shell (!ls), whoever it is sent to: it goes as it is, because a
+        // shell would run a note from alb as commands.
+        if is_shell_line(&text) || (target.is_none() && is_cli_command(&text)) {
+            let index = self.own_tab(target.as_ref());
+            // An agent that is named is shown, and with that started when
+            // it has not run yet.
+            if let Some(index) = index.filter(|index| *index != self.active) {
+                self.show_tab(index);
+            }
+            let Some(index) = index.filter(|index| self.tabs[*index].running()) else {
                 self.notify("that agent is not running · Enter in its tab starts it", Duration::from_secs(5));
                 return;
-            }
+            };
+            self.tabs[index].own_command = true;
             self.enqueue(index, vec![Step::WaitReady, Step::Paste(text.clone()), Step::Enter], text);
             self.prompt.clear();
             self.focus = self.home();
@@ -1910,34 +2674,139 @@ impl App {
             return;
         }
 
-        let task = self.router.classify(&text);
-        let (agent, model) = match &target {
-            Some(Target::Agent(name)) => (Some(name.as_str()), None),
-            Some(Target::Model(name)) => (None, Some(name.as_str())),
-            None => (None, None),
-        };
-        // With every message going through alb, most are follow-ups: they
-        // belong with the agent that already holds the conversation. Once
-        // that conversation has gone quiet the message is a new task, and
-        // goes wherever the most quota is left.
-        let holder = if self.cfg.auto { self.holder() } else { None };
-        let stay = holder.as_deref().filter(|_| self.conversation_is_live());
-        let ask = Ask { pin: self.pin.as_deref(), agent, model, stay, ..Ask::default() };
-        let Some(decision) =
-            self.router.choose(task, ask, |choice| self.unavailable(choice), |choice| self.remaining(choice))
-        else {
+        let Some(Routed { task, decision, from }) = self.route(target.as_ref(), &text) else {
             self.notify("no agent can take this task right now", Duration::from_secs(6));
             return;
         };
-        // The conversation moves to another agent: tell it where to look.
-        let context = holder
-            .filter(|from| *from != decision.candidate.agent)
-            .map_or(String::new(), |from| self.moved_note(&from));
+        // The conversation moves to another agent: it is told what was said.
+        let context = from.map_or(String::new(), |from| self.moved_note(&from, &decision.candidate.agent));
         if task == TaskType::Plan {
             self.begin_plan(&decision, text, &context);
         } else {
             self.send_task(&decision, task.label(), format!("{text}{context}"), text);
         }
+    }
+
+    /// The tab that gets a CLI's own command or a line for its shell: the
+    /// one on screen, or the agent named in front of it.
+    fn own_tab(&self, target: Option<&Target>) -> Option<usize> {
+        let named = |name: &str| self.tabs.iter().position(|tab| tab.spec.name == name);
+        match target {
+            None => Some(self.active).filter(|index| *index < self.tabs.len()),
+            Some(Target::Agent(name)) => named(name),
+            Some(Target::Model(alias)) => self.router.resolve_model(alias).and_then(|choice| named(&choice.agent)),
+        }
+    }
+
+    /// Who gets a message, and why. Nothing is sent or changed here: the
+    /// status line asks the same question while the message is typed.
+    fn route(&self, target: Option<&Target>, text: &str) -> Option<Routed> {
+        let task = self.router.classify(text);
+        let (agent, model) = match target {
+            Some(Target::Agent(name)) => (Some(name.as_str()), None),
+            Some(Target::Model(name)) => (None, Some(name.as_str())),
+            None => (None, None),
+        };
+        // With every message going through alb, most are follow-ups: they
+        // belong with the agent that already holds the conversation, for as
+        // long as it can run. Once that conversation has gone quiet the
+        // message may be a new task: the agent keeps it unless another
+        // subscription is clearly better off.
+        let holder = if self.cfg.auto { self.holder() } else { None };
+        let live = self.conversation_is_live();
+        let on_model = self.tabs.get(self.active).and_then(|tab| tab.model.as_deref());
+        let stay = holder.as_deref().filter(|_| live).map(|agent| Stay { agent, model: on_model });
+        let last = holder.as_deref().filter(|_| !live);
+        let ask = Ask { pin: self.pin.as_deref(), agent, model, stay, last, ..Ask::default() };
+        let decision = self.router.choose(task, ask, |choice| self.unavailable(choice), |choice| self.pace(choice))?;
+        let from = holder.filter(|from| *from != decision.candidate.agent);
+        Some(Routed { task, decision, from })
+    }
+
+    /// What Enter would do with the message in the bar, for the status
+    /// line: who gets it, on which model, and why. `None` when the bar
+    /// holds no message for an agent.
+    fn preview(&self) -> Option<String> {
+        let names: Vec<String> = self.tabs.iter().map(|tab| tab.spec.name.clone()).collect();
+        let models = self.router.model_aliases(&names);
+        let Submission::Task { target, text } = parse_submission(self.prompt.text(), &names, &models) else {
+            return None;
+        };
+        // A line for a CLI's shell is not routed and nothing is added to it.
+        if is_shell_line(&text) {
+            let name = &self.tabs.get(self.own_tab(target.as_ref())?)?.spec.name;
+            return Some(format!("↵ {name} runs this in its shell mode · sent as typed"));
+        }
+        // A command of the CLI goes to the agent on screen as it is, and
+        // what is typed while a plan waits is about that plan.
+        if target.is_none() && (is_cli_command(&text) || (self.cfg.auto && self.plan_waits())) {
+            return None;
+        }
+        let Some(routed) = self.route(target.as_ref(), &text) else {
+            return Some("↵ no agent can take this right now · /usage shows why".to_string());
+        };
+        let candidate = &routed.decision.candidate;
+        let index = self.tabs.iter().position(|tab| tab.spec.name == candidate.agent)?;
+        let fit = self.fit(index, candidate);
+        let kept = fit.kept.map_or(String::new(), |reason| format!(" · model not changed: {reason}"));
+        let mut line = format!("↵ {} → {} ({}{kept})", routed.task.label(), fit.shown, routed.decision.why);
+        // The message is about to leave the agent on screen and nobody
+        // asked for that: say how to overrule it, if that would work.
+        if let Some(from) = routed.from.filter(|_| target.is_none() && self.pin.is_none()) {
+            let ask = Ask { agent: Some(&from), ..Ask::default() };
+            let there = self.router.choose(routed.task, ask, |c| self.unavailable(c), |c| self.pace(c));
+            if there.is_some_and(|decision| self.unavailable(&decision.candidate).is_none()) {
+                line.push_str(&format!(" · @{from} keeps it here"));
+            }
+        }
+        Some(line)
+    }
+
+    /// How the tab at `index` will run `candidate`: on the model the router
+    /// chose, when the tab can be put on it without losing anything.
+    fn fit(&self, index: usize, candidate: &Candidate) -> Fit {
+        let tab = &self.tabs[index];
+        let as_chosen = Fit { shown: candidate.label(), kept: None, change: None };
+        let Some(model) = candidate.model.as_ref().filter(|model| tab.running() && tab.model.as_ref() != Some(*model))
+        else {
+            return as_chosen;
+        };
+        let name = &tab.spec.name;
+        let kind = tab.spec.kind();
+        let fixed_in_config = tab.spec.args.iter().any(|arg| arg == "--model" || arg == "-m");
+        // A model is changed by restarting the program. With nothing said
+        // yet that costs nothing. Otherwise the conversation must survive:
+        // only Claude Code can pick a session back up by id, only when alb
+        // knows the id, and never while work is in flight that a restart
+        // would throw away.
+        let blocker = if fixed_in_config {
+            Some("the config fixes its model".to_string())
+        } else if kind == AgentKind::Other {
+            Some(format!("{name} takes no model"))
+        } else if !tab.used {
+            None
+        } else if kind != AgentKind::Claude {
+            Some(format!("{name} cannot change model in a running session"))
+        } else if tab.last_output.is_some_and(|at| at.elapsed() < self.timing.plan_quiet) {
+            Some(format!("{name} is busy"))
+        } else if tab.session_id.is_none() {
+            Some("alb cannot name this session".to_string())
+        } else {
+            None
+        };
+        if let Some(reason) = blocker {
+            let shown = match &tab.model {
+                Some(current) => format!("{name}·{current}"),
+                None => name.clone(),
+            };
+            return Fit { shown, kept: Some(reason), change: None };
+        }
+        // Claude Code refuses to resume a session in which nothing was
+        // said, so ask whether anything was.
+        let empty = tab.session_id.as_deref().is_some_and(|id| {
+            self.watch.as_ref().and_then(|watch| watch.has_conversation(&tab.spec, id)) == Some(false)
+        });
+        Fit { change: Some((model.clone(), tab.used && !empty)), ..as_chosen }
     }
 
     /// The agent on screen, when a conversation is going on with it.
@@ -1959,17 +2828,31 @@ impl App {
         self.plans_dir.parent().map(|folder| folder.join("state.md")).filter(|file| file.exists())
     }
 
+    /// The part of the conversation the agent called `to` has not seen,
+    /// ready to be put into a message for it. `None` when the agents' logs
+    /// are not followed or hold nothing new for it.
+    fn catch_up(&self, to: &str) -> Option<String> {
+        let brief = self.watch.as_ref()?.brief(to)?;
+        Some(format!("You have not seen this part of it, oldest first:\n\n{brief}"))
+    }
+
     /// What a message carries when it leaves the agent that has the
-    /// conversation: the next agent starts without it.
-    fn moved_note(&self, from: &str) -> String {
-        let look = match self.state_file() {
-            Some(file) => format!(
-                "first read {} for where the work stands, and check git status and git diff for changes already made",
-                file.display()
-            ),
-            None => "check git status and git diff for changes already made".to_string(),
-        };
-        format!("\n\n{MOVED_NOTE} ({from}). If the request depends on it, {look}.)")
+    /// conversation: the next agent starts without it. What was said goes
+    /// along in the message itself. Sending the agent off to read a file
+    /// and the git diff first cost it half a minute and a good deal of
+    /// quota, and it found nothing when the file had not caught up.
+    fn moved_note(&self, from: &str, to: &str) -> String {
+        let so_far = self.catch_up(to).unwrap_or_else(|| {
+            let look = match self.state_file() {
+                Some(file) => format!(
+                    "first read {} for where the work stands, and check git status and git diff for changes already made",
+                    file.display()
+                ),
+                None => "check git status and git diff for changes already made".to_string(),
+            };
+            format!("If the request depends on it, {look}.")
+        });
+        format!("\n\n{MOVED_NOTE} ({from}). {so_far})")
     }
 
     /// Shows the chosen agent, puts it on the chosen model and queues the
@@ -1983,64 +2866,20 @@ impl App {
             return None;
         };
 
-        let mut shown = candidate.label();
-        let mut note = String::new();
+        let Fit { shown, kept, change } = self.fit(index, candidate);
+        let mut note = kept.map_or(String::new(), |reason| format!(" · model not changed: {reason}"));
         if self.tabs[index].running() {
             self.show_tab(index);
-            let busy_for = self.timing.plan_quiet;
-            let tab = &self.tabs[index];
-            if let Some(model) = &candidate.model
-                && tab.model.as_ref() != Some(model)
-            {
-                let name = &tab.spec.name;
-                let kind = tab.spec.kind();
-                let fixed_in_config = tab.spec.args.iter().any(|arg| arg == "--model" || arg == "-m");
-                // A model is changed by restarting the program. With nothing
-                // said yet that costs nothing. Otherwise the conversation
-                // must survive: only Claude Code can pick a session back up
-                // by id, only when alb knows the id, and never while work is
-                // in flight that a restart would throw away.
-                let blocker = if fixed_in_config {
-                    Some("the config fixes its model".to_string())
-                } else if kind == AgentKind::Other {
-                    Some(format!("{name} takes no model"))
-                } else if !tab.used {
-                    None
-                } else if kind != AgentKind::Claude {
-                    Some(format!("{name} cannot change model in a running session"))
-                } else if tab.last_output.is_some_and(|at| at.elapsed() < busy_for) {
-                    Some(format!("{name} is busy"))
-                } else if tab.session_id.is_none() {
-                    Some("alb cannot name this session".to_string())
+            if let Some((model, keep_conversation)) = change {
+                note = if keep_conversation && decision.why == "same conversation" {
+                    format!(" · now on {model}")
+                } else if keep_conversation {
+                    format!(" · same conversation, now on {model}")
                 } else {
-                    None
+                    format!(" · started on {model}")
                 };
-                match blocker {
-                    Some(reason) => {
-                        shown = match &tab.model {
-                            Some(current) => format!("{name}·{current}"),
-                            None => name.clone(),
-                        };
-                        note = format!(" · model not changed: {reason}");
-                    }
-                    None => {
-                        // Claude Code refuses to resume a session in which
-                        // nothing was said, so ask whether anything was.
-                        let empty = tab.session_id.as_deref().is_some_and(|id| {
-                            self.watch.as_ref().and_then(|watch| watch.has_conversation(&tab.spec, id)) == Some(false)
-                        });
-                        let keep_conversation = tab.used && !empty;
-                        note = if keep_conversation && decision.why == "same conversation" {
-                            format!(" · now on {model}")
-                        } else if keep_conversation {
-                            format!(" · same conversation, now on {model}")
-                        } else {
-                            format!(" · started on {model}")
-                        };
-                        self.tabs[index].model = Some(model.clone());
-                        self.launch(index, keep_conversation);
-                    }
-                }
+                self.tabs[index].model = Some(model);
+                self.launch(index, keep_conversation);
             }
         } else {
             if candidate.model.is_some() {
@@ -2054,6 +2893,7 @@ impl App {
         }
         let steps = vec![Step::WaitReady, Step::Paste(typed), Step::Enter];
 
+        self.tabs[index].own_command = false;
         self.tabs[index].why = Some(format!("{label} → {shown} ({}{note})", decision.why));
         if !original.is_empty() {
             self.tabs[index].last_task = Some(original.clone());
@@ -2101,7 +2941,13 @@ impl App {
         const STEADY: Duration = Duration::from_millis(400);
         /// For a program alb has no pattern for: this long without output.
         const QUIET: Duration = Duration::from_millis(300);
+        /// How long a box that vanished right after the paste is waited
+        /// for before the message is taken back.
+        const BOX_BACK: Duration = Duration::from_secs(1);
+        /// How often Enter is pressed for one message at most.
+        const ENTER_TRIES: u8 = 4;
 
+        let again = self.timing.enter_again;
         let tab = &mut self.tabs[index];
         if !tab.running() {
             return true;
@@ -2138,12 +2984,70 @@ impl App {
                     tab.used = true;
                     tab.talk.said(now);
                     tab.emu.scroll_to_bottom();
-                    tab.write(encode_paste(&text, tab.emu.screen().bracketed_paste()));
+                    let bracketed = tab.emu.screen().bracketed_paste();
+                    // The mark that opens a CLI's shell mode has to be
+                    // typed. agy takes a pasted one for the start of a
+                    // message and asks its model.
+                    let bytes = match text.trim_start().strip_prefix('!').filter(|_| is_shell_line(&text)) {
+                        Some(command) => [b"!".as_slice(), &encode_paste(command.trim_start(), bracketed)].concat(),
+                        None => encode_paste(&text, bracketed),
+                    };
+                    tab.write(bytes);
                     tab.not_before = Some(now + SUBMIT_DELAY);
+                    tab.pasted = Some((text, now));
                 }
                 Step::Enter => {
+                    // Enter sends a message only where the message is. A
+                    // question that opened over the box since the paste
+                    // (codex asks about a new version this way) would take
+                    // the key as its answer.
+                    let kind = tab.spec.kind();
+                    if readable(kind)
+                        && let Some((text, since)) = &tab.pasted
+                        && !shows_message(kind, tab.emu.screen(), text)
+                        && !input_ready(kind, tab.emu.screen())
+                    {
+                        if now.duration_since(*since) < BOX_BACK {
+                            return false;
+                        }
+                        tab.pasted = None;
+                        tab.box_lost = true;
+                        return true;
+                    }
+                    let sent = tab.pasted.take();
                     tab.write(b"\r".to_vec());
                     tab.not_before = Some(now + Duration::from_millis(300));
+                    // Where alb can read the box it looks again: a message
+                    // that is still in it was not taken.
+                    if readable(kind)
+                        && let Some((text, _)) = sent
+                    {
+                        tab.steps.pop_front();
+                        tab.steps.push_front(Step::Taken(text, 1));
+                        tab.not_before = Some(now + again);
+                        continue;
+                    }
+                }
+                Step::Taken(text, pressed) => {
+                    // A CLI can drop an Enter that reaches it too early:
+                    // codex did, just after it had started, and the line
+                    // stayed in its box. Enter is pressed again only where
+                    // the message still stands, as the first one was.
+                    let kind = tab.spec.kind();
+                    let screen = tab.emu.screen();
+                    let in_box =
+                        still_shows_message(kind, screen, &text) && (is_shell_line(&text) || input_ready(kind, screen));
+                    if in_box {
+                        if pressed >= ENTER_TRIES {
+                            tab.unsent = true;
+                            return true;
+                        }
+                        tab.write(b"\r".to_vec());
+                        tab.steps.pop_front();
+                        tab.steps.push_front(Step::Taken(text, pressed + 1));
+                        tab.not_before = Some(now + again * u32::from(pressed + 1));
+                        continue;
+                    }
                 }
             }
             tab.steps.pop_front();
@@ -2156,6 +3060,13 @@ impl App {
         tab.steps.clear();
         let name = tab.spec.name.clone();
         let stopped = !tab.running();
+        let box_lost = std::mem::take(&mut tab.box_lost);
+        let unsent = std::mem::take(&mut tab.unsent);
+        if unsent {
+            // The message is in the agent's box. Put back in the bar as
+            // well, it would be sent twice.
+            tab.task_text = None;
+        }
         if let Some(text) = tab.task_text.take() {
             self.prompt.set(&text);
             self.focus = Focus::Prompt;
@@ -2165,6 +3076,10 @@ impl App {
         }
         let message = if stopped {
             format!("{name} is not running · your task is back in the prompt bar")
+        } else if unsent {
+            format!("{name} has not taken your message · it is still in its box · press Enter there to send it")
+        } else if box_lost {
+            format!("{name} opened something over its input box · nothing was sent · your message is back in the bar")
         } else {
             format!("{name} is not at its input box · answer what it asks, then press Enter to send")
         };
@@ -2273,12 +3188,9 @@ impl App {
         let Some(plan) = self.plan.take() else { return };
         let Some(holder) = self.tabs.get(plan.tab).map(|tab| tab.spec.name.clone()) else { return };
         let ask = Ask { pin: self.pin.as_deref(), prefer: Some(&holder), ..Ask::default() };
-        let Some(decision) = self.router.choose(
-            TaskType::Build,
-            ask,
-            |choice| self.unavailable(choice),
-            |choice| self.remaining(choice),
-        ) else {
+        let Some(decision) =
+            self.router.choose(TaskType::Build, ask, |choice| self.unavailable(choice), |choice| self.pace(choice))
+        else {
             self.notify("no agent can build this right now", Duration::from_secs(6));
             return;
         };
@@ -2335,10 +3247,22 @@ impl App {
                 self.show_tab(index);
                 return;
             }
-            if areas.prompt.contains(at) {
+            // The bar as drawn: a long message makes it several rows tall.
+            if areas.prompt.contains(at) || self.prompt_area.contains(at) {
+                self.cancel_slash();
                 self.focus = Focus::Prompt;
                 return;
             }
+        }
+        if self.panel.is_some() {
+            // The wheel scrolls a page of alb's own. Nothing else on it
+            // answers to the mouse.
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll_panel(-WHEEL_LINES),
+                MouseEventKind::ScrollDown => self.scroll_panel(WHEEL_LINES),
+                _ => {}
+            }
+            return;
         }
         if areas.pane.is_empty() {
             return;
@@ -2351,7 +3275,12 @@ impl App {
         let col = mouse.column.clamp(areas.pane.x, areas.pane.right() - 1) - areas.pane.x;
         let row = mouse.row.clamp(areas.pane.y, areas.pane.bottom() - 1) - areas.pane.y;
         if pressed {
-            self.focus = self.home();
+            match &mut self.slash {
+                // A click in the agent's menu may change what is in its
+                // input box.
+                Some(slash) => slash.known = false,
+                None => self.focus = self.home(),
+            }
         }
 
         let Some(tab) = self.tabs.get(self.active) else { return };
@@ -2470,6 +3399,8 @@ mod tests {
             ask_stuck: Duration::from_millis(300),
             conversation_idle: Duration::from_secs(60),
             working_for: Duration::from_millis(200),
+            arrows_stay: Duration::from_secs(30),
+            enter_again: Duration::from_millis(150),
         }
     }
 
@@ -2506,6 +3437,7 @@ mod tests {
                 watch,
                 repo_root: None,
                 state_file: None,
+                history_file: None,
             };
             let mut app = App::new(cfg, 80, 24, env, tx);
             app.set_timing(quick());
@@ -2611,6 +3543,20 @@ mod tests {
         }
     }
 
+    /// A watcher that has the conversation so far to hand on.
+    struct Briefing;
+
+    impl SessionWatch for Briefing {
+        fn agent_starting(&self, _spec: &AgentSpec, _resume: Option<&str>) -> Vec<String> {
+            Vec::new()
+        }
+        fn brief(&self, reader: &str) -> Option<String> {
+            Some(format!(
+                "User to one: add rate limiting\none replied: Limiter added, {reader}.\n\nThe whole record is in /p/.alb/transcript.md."
+            ))
+        }
+    }
+
     /// A watcher that knows the session has no messages in it yet.
     struct EmptySession(Seen);
 
@@ -2673,7 +3619,7 @@ mod tests {
         let lines = panel(&rig).expect("the dashboard");
         let text = lines.join("\n");
         assert!(lines[0].starts_with("Usage"), "{text}");
-        assert!(text.contains("one") && text.contains("█████████░░░  75%"), "{text}");
+        assert!(text.contains("one") && text.contains("█████████░░░   75%"), "{text}");
         assert!(text.contains("two") && text.contains("nothing known yet"), "{text}");
         assert!(text.contains("Tasks sent since alb started: 1 to one"), "{text}");
 
@@ -2684,6 +3630,39 @@ mod tests {
             "and is not passed on"
         );
         assert_eq!(rig.app.prompt_text(), "");
+    }
+
+    #[test]
+    fn the_usage_page_says_where_a_new_task_would_go_and_why() {
+        let mut rig = Rig::echoing();
+        let window = Window { minutes: 300, used_percent: 95.0, resets_at: epoch_now() + 3630 };
+        rig.signal(Signal::Usage { agent: "one".into(), windows: vec![window] });
+        rig.open_prompt();
+        rig.type_text("/usage");
+        rig.press(KeyCode::Enter);
+        let lines = panel(&rig).expect("the dashboard");
+        let text = lines.join("\n");
+        let at = lines.iter().position(|line| line.starts_with("A new task")).expect(&text);
+        assert_eq!(lines[at], "A new task    build → two (one is 95% used with 1h to go)", "{text}");
+        assert_eq!(lines[at + 1], "              plan → two (one is 95% used with 1h to go)", "{text}");
+        assert_eq!(lines[at + 2], "              routine → two (one is 95% used with 1h to go)", "{text}");
+        assert!(text.contains("A message in a conversation stays with its agent"), "{text}");
+    }
+
+    #[test]
+    fn the_usage_page_shows_a_pin_as_the_reason() {
+        let mut rig = Rig::echoing();
+        rig.open_prompt();
+        rig.type_text("/pin two");
+        rig.press(KeyCode::Enter);
+        rig.open_prompt();
+        if rig.app.focus() != Focus::Prompt {
+            rig.open_prompt();
+        }
+        rig.type_text("/usage");
+        rig.press(KeyCode::Enter);
+        let text = panel(&rig).expect("the dashboard").join("\n");
+        assert!(text.contains("A new task    build → two (pinned to two)"), "{text}");
     }
 
     #[test]
@@ -2755,13 +3734,28 @@ mod tests {
     #[test]
     fn known_usage_is_shown_and_an_agent_that_is_nearly_out_gives_way() {
         let mut rig = Rig::echoing();
-        let window = Window { minutes: 300, used_percent: 95.0, resets_at: epoch_now() + 3600 };
+        let window = Window { minutes: 300, used_percent: 95.0, resets_at: epoch_now() + 3630 };
         rig.signal(Signal::Usage { agent: "one".into(), windows: vec![window] });
-        assert_eq!(rig.app.view().usage, "one 95%");
+        assert_eq!(ui::usage_words(&rig.app.view().usage[0]), "one █ 95%");
         rig.open_prompt();
         rig.type_text("add rate limiting");
         rig.press(KeyCode::Enter);
-        assert_eq!(rig.status(), "› build → two (more quota left than one at 5%)");
+        assert_eq!(rig.status(), "› build → two (one is 95% used with 1h to go)");
+    }
+
+    #[test]
+    fn quota_about_to_reset_unused_gets_the_work_first() {
+        // most of two's week would be lost tomorrow; one has a week to go
+        let mut rig = Rig::echoing();
+        let day = 24 * 3600;
+        let fresh = Window { minutes: 10080, used_percent: 10.0, resets_at: epoch_now() + 6 * day + 30 };
+        let expiring = Window { minutes: 10080, used_percent: 20.0, resets_at: epoch_now() + day + 30 };
+        rig.signal(Signal::Usage { agent: "one".into(), windows: vec![fresh] });
+        rig.signal(Signal::Usage { agent: "two".into(), windows: vec![expiring] });
+        rig.open_prompt();
+        rig.type_text("add rate limiting");
+        rig.press(KeyCode::Enter);
+        assert_eq!(rig.status(), "› build → two (two is 20% used with 1d to go)");
     }
 
     #[test]
@@ -2781,6 +3775,24 @@ mod tests {
         let typed = rig.app.screen_text(1);
         assert!(typed.contains("another coding agent (one), which hit its usage limit"), "{typed}");
         assert!(typed.contains("git status"), "{typed}");
+    }
+
+    #[test]
+    fn a_handoff_takes_the_conversation_along_and_leads_with_the_request() {
+        let agents = vec![bash("one", "echo one-ready; cat"), bash("two", "echo two-ready; cat")];
+        let mut rig = Rig::with(agents, Some(Box::new(Briefing)));
+        rig.wait("first agent to be ready", |app| app.screen_text(0).contains("one-ready"));
+        rig.task("add rate limiting", 0);
+        rig.limit("one");
+        rig.wait("the handoff", |app| app.screen_text(1).contains("taking over"));
+        rig.wait("all of it to arrive", |app| app.screen_text(1).contains("check git status"));
+        let typed = rig.app.screen_text(1);
+        let request = typed.find("add rate limiting").expect("the request");
+        let note =
+            typed.find("(alb: this continues a conversation held in another coding agent (one)").expect("the note");
+        assert!(request < note, "what was asked comes first, as in any other message:\n{typed}");
+        assert!(typed.contains("one replied: Limiter added, two."), "{typed}");
+        assert!(!typed.contains("state.md"), "nothing has to be looked up first:\n{typed}");
     }
 
     #[test]
@@ -2870,6 +3882,7 @@ mod tests {
                 watch: None,
                 repo_root: None,
                 state_file: Some(file.to_path_buf()),
+                history_file: None,
             };
             (App::new(cfg, 80, 24, env, tx), rx)
         };
@@ -2916,6 +3929,7 @@ mod tests {
             watch: None,
             repo_root: Some(repo.clone()),
             state_file: None,
+            history_file: None,
         };
         let mut app = App::new(cfg, 80, 24, env, tx);
         app.set_timing(quick());
@@ -2957,7 +3971,7 @@ mod tests {
         rig.open_prompt();
         rig.type_text("fix the typo");
         rig.press(KeyCode::Enter);
-        assert!(rig.status().starts_with("› routine → codex (agy is out of quota"), "{}", rig.status());
+        assert!(rig.status().starts_with("› routine → codex (agy is out of gemini quota"), "{}", rig.status());
     }
 
     #[test]
@@ -3633,7 +4647,12 @@ done"#;
     fn loop_rig(dir: &crate::workspace::testdir::TestDir, headless: &str) -> Rig {
         let mut rig = Rig::new(vec![headless_claude(dir.path(), headless)]);
         rig.app.set_timing(Timing { loop_min: Duration::ZERO, ..quick() });
-        rig.wait("claude", |app| app.screen_text(0).contains("❯"));
+        // The whole input box, down to the rule that closes it: a test
+        // that compares the screen later must not start from half of it.
+        rig.wait("claude", |app| {
+            let screen = app.screen_text(0);
+            screen.contains("❯") && screen.trim_end().ends_with('─')
+        });
         rig
     }
 
@@ -3913,6 +4932,29 @@ done"#;
     /// input box, then the box again.
     const ASKS_AFTER_FIRST_LINE: &str = "printf '%s\\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; read first; printf '\\033[2J\\033[H'; printf '%s\\n' ' Allow this command?' ' ❯ 1. Yes' '   2. No'; read -n1 answer; printf '\\033[2J\\033[H'; echo \"ANSWERED:$answer\"; printf '%s\\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; cat";
 
+    /// Shows its input box, and at the first key that reaches it a question
+    /// in the place of the box. Says so if a line is ever entered there.
+    const ASKS_AS_SOON_AS_TYPED_TO: &str = "printf '%s\\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; IFS= read -r -n1 first; printf '\\033[2J\\033[H'; printf '%s\\n' ' Update available' ' ❯ 1. Update now' '   2. Skip'; IFS= read -r rest; echo ENTER-WAS-PRESSED; cat";
+
+    #[test]
+    fn enter_is_not_pressed_when_a_question_opens_over_the_box_alb_typed_into() {
+        // seen 2026-12-04: codex opened its "Update available" question
+        // while alb was typing a message for it. alb's Enter chose "Update
+        // now", codex was upgraded through Homebrew and the message was lost.
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let mut rig = auto_claude(&dir, ASKS_AS_SOON_AS_TYPED_TO);
+        rig.type_text("add rate limiting");
+        rig.press(KeyCode::Enter);
+        rig.wait("the question", |app| app.screen_text(0).contains("Update available"));
+        rig.wait("the message to come back", |app| app.prompt_text() == "add rate limiting");
+        assert_eq!(
+            rig.status(),
+            "claude opened something over its input box · nothing was sent · your message is back in the bar"
+        );
+        rig.rest(Duration::from_millis(600));
+        assert!(!rig.app.screen_text(0).contains("ENTER-WAS-PRESSED"), "{}", rig.app.screen_text(0));
+    }
+
     fn auto_claude(dir: &crate::workspace::testdir::TestDir, body: &str) -> Rig {
         let mut rig = Rig::auto(vec![fake_cli(dir.path(), "claude", body)], None);
         rig.wait("claude", |app| app.screen_text(0).contains("❯"));
@@ -3924,7 +4966,7 @@ done"#;
         let dir = crate::workspace::testdir::TestDir::new("auto");
         let mut rig = auto_claude(&dir, CLAUDE_BOX);
         assert_eq!(rig.app.focus(), Focus::Prompt);
-        assert!(rig.status().contains("alb picks"), "{}", rig.status());
+        assert!(rig.app.view().placeholder.contains("alb picks"), "{}", rig.app.view().placeholder);
 
         rig.type_text("add rate limiting");
         assert_eq!(rig.app.prompt_text(), "add rate limiting");
@@ -3947,8 +4989,10 @@ done"#;
         rig.wait("the Esc", |app| app.screen_text(0).contains("^["));
         rig.press(KeyCode::BackTab);
         rig.wait("shift+tab", |app| app.screen_text(0).contains("^[[Z"));
-        rig.press(KeyCode::Up);
-        rig.wait("the arrow", |app| app.screen_text(0).contains("^[[A"));
+        rig.press(KeyCode::Down);
+        rig.wait("the arrow", |app| app.screen_text(0).contains("^[[B"));
+        rig.press(KeyCode::Left);
+        rig.wait("the arrow", |app| app.screen_text(0).contains("^[[D"));
         assert_eq!(rig.app.focus(), Focus::Prompt);
         assert_eq!(rig.app.prompt_text(), "");
     }
@@ -4132,35 +5176,285 @@ done"#;
     }
 
     #[test]
-    fn a_follow_up_moves_to_another_agent_with_a_note_when_quota_runs_low() {
+    fn a_follow_up_stays_with_its_agent_when_that_agents_quota_runs_low() {
+        // seen 2026-12-04: with claude above 75% used every message left
+        // it, and had to be sent back by hand each time
         let dir = crate::workspace::testdir::TestDir::new("auto");
         let mut rig = claude_and_codex(&dir);
         say(&mut rig, "add rate limiting", 0);
         rig.signal(Signal::Usage {
             agent: "claude".into(),
-            windows: vec![Window { minutes: 300, used_percent: 90.0, resets_at: epoch_now() + 3600 }],
+            windows: vec![Window { minutes: 10080, used_percent: 90.0, resets_at: epoch_now() + 5 * 24 * 3600 }],
+        });
+
+        say(&mut rig, "now cover it with tests", 0);
+        assert_eq!(rig.app.active(), 0);
+        assert_eq!(rig.status(), "› build → claude·sonnet (same conversation)");
+        assert!(!rig.app.screen_text(1).contains("cover it with tests"));
+    }
+
+    #[test]
+    fn a_message_sent_back_to_an_agent_low_on_quota_stays_there_afterwards() {
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let mut rig = claude_and_codex(&dir);
+        rig.signal(Signal::Usage {
+            agent: "claude".into(),
+            windows: vec![Window { minutes: 10080, used_percent: 90.0, resets_at: epoch_now() + 5 * 24 * 3600 }],
+        });
+        // a new task goes to codex, because claude is far behind
+        say(&mut rig, "add rate limiting", 1);
+        assert!(rig.status().starts_with("› build → codex (claude is 90% used with"), "{}", rig.status());
+        // the user wants claude for it, and says so once
+        say(&mut rig, "@claude take this over", 0);
+        say(&mut rig, "now cover it with tests", 0);
+        assert_eq!(rig.status(), "› build → claude·sonnet (same conversation)");
+        assert_eq!(rig.app.active(), 0);
+    }
+
+    #[test]
+    fn a_message_that_changes_agent_takes_the_conversation_along() {
+        // seen 2026-12-04: the next agent was told to go and read a file
+        // and the git diff "if the request depends on it". It spent half a
+        // minute and a 3,700-line diff on a one-line change, and when the
+        // talk had been with agy it found nothing at all.
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let agents = vec![fake_cli(dir.path(), "claude", CLAUDE_BOX), fake_cli(dir.path(), "codex", CODEX_BOX)];
+        let mut rig = Rig::auto(agents, Some(Box::new(Briefing)));
+        rig.wait("claude", |app| app.screen_text(0).contains("❯"));
+        say(&mut rig, "add rate limiting", 0);
+        say(&mut rig, "@codex now cover it with tests", 1);
+        let screen = rig.app.screen_text(1);
+        assert!(screen.contains("another coding agent (claude). You have not seen this part of it"), "{screen}");
+        assert!(screen.contains("one replied: Limiter added, codex."), "{screen}");
+        assert!(screen.contains("The whole record is in /p/.alb/transcript.md.)"), "{screen}");
+        assert!(!screen.contains("git diff") && !screen.contains("state.md"), "no errand first:\n{screen}");
+    }
+
+    #[test]
+    fn a_line_for_the_shell_is_sent_as_typed_and_never_with_a_note() {
+        // A CLI in shell mode runs what it is given. A note from alb after
+        // the command would be run too, and a brief quotes replies that are
+        // full of backticks.
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let agents = vec![fake_cli(dir.path(), "claude", CLAUDE_BOX), fake_cli(dir.path(), "codex", CODEX_BOX)];
+        let mut rig = Rig::auto(agents, Some(Box::new(Briefing)));
+        rig.wait("claude", |app| app.screen_text(0).contains("❯"));
+        say(&mut rig, "add rate limiting", 0);
+        // to the agent on screen: no routing by its wording, no restart
+        rig.type_text("!grep -rn plan src");
+        assert_eq!(rig.status(), "↵ claude runs this in its shell mode · sent as typed");
+        rig.press(KeyCode::Enter);
+        rig.wait("the line", |app| app.screen_text(0).contains("!grep -rn plan src"));
+        assert_eq!(rig.app.active(), 0);
+        assert!(rig.app.plan.is_none(), "the word plan in a command asks for no plan");
+        // to an agent that is named: shown, and given the line alone
+        rig.type_text("@codex !ls -la");
+        assert_eq!(rig.status(), "↵ codex runs this in its shell mode · sent as typed");
+        rig.press(KeyCode::Enter);
+        rig.wait("the line", |app| app.screen_text(1).contains("!ls -la"));
+        assert_eq!(rig.app.active(), 1);
+        rig.rest(Duration::from_millis(400));
+        let screen = rig.app.screen_text(1);
+        assert!(!screen.contains("alb:") && !screen.contains("replied"), "nothing but the line:\n{screen}");
+    }
+
+    #[test]
+    fn the_mark_that_opens_a_shell_line_is_typed_and_the_command_pasted() {
+        // seen 2026-12-04: agy took a pasted "!pwd" for a message and asked
+        // its model. Typed, the "!" opens shell mode in all three CLIs.
+        let mut rig = Rig::new(vec![bash("paste", r"printf '\033[?2004h'; echo ready; cat -v")]);
+        rig.wait("ready", |app| app.screen_text(0).contains("ready"));
+        rig.open_prompt();
+        rig.type_text("!ls -la");
+        rig.press(KeyCode::Enter);
+        rig.wait("the line", |app| app.screen_text(0).contains("!^[[200~ls -la^[[201~"));
+    }
+
+    /// A codex whose box is drawn under a rule, as 0.174 draws it.
+    fn boxed_codex(dir: &crate::workspace::testdir::TestDir, then: &str) -> Rig {
+        let body = format!("rule='──────────────────────────────'; printf '%s\\n› ' \"$rule\"; {then}");
+        let mut rig = Rig::auto(vec![fake_cli(dir.path(), "codex", &body)], None);
+        rig.wait("codex", |app| app.screen_text(0).contains("›"));
+        rig
+    }
+
+    #[test]
+    fn an_enter_the_cli_did_not_take_is_pressed_again() {
+        // seen 2026-12-04: codex 0.174.0 had only just started when alb
+        // pasted a line and pressed Enter. codex dropped the key. The line
+        // stayed in its box, unsent, and alb said it had been sent.
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let deaf_once = "IFS= read -r first; printf '%s\\n› %s' \"$rule\" \"$first\"; IFS= read -r again; \
+                         printf 'sent: %s\\n%s\\n› ' \"$first\" \"$rule\"; cat";
+        let mut rig = boxed_codex(&dir, deaf_once);
+        rig.type_text("fix the flaky test");
+        rig.press(KeyCode::Enter);
+        rig.wait("the message to be sent", |app| app.screen_text(0).contains("sent: fix the flaky test"));
+        rig.rest(Duration::from_millis(700));
+        assert!(!rig.app.screen_text(0).contains("sent: \n"), "{}", rig.app.screen_text(0));
+        assert!(!rig.status().contains("has not taken"), "{}", rig.status());
+    }
+
+    #[test]
+    fn an_enter_that_was_taken_is_not_pressed_again() {
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let counting = "n=0; while IFS= read -r line; do n=$((n+1)); \
+                        printf 'line %s: [%s]\\n%s\\n› ' \"$n\" \"$line\" \"$rule\"; done";
+        let mut rig = boxed_codex(&dir, counting);
+        rig.type_text("fix the flaky test");
+        rig.press(KeyCode::Enter);
+        rig.wait("the message to be sent", |app| app.screen_text(0).contains("line 1: [fix the flaky test]"));
+        rig.rest(Duration::from_millis(900));
+        assert!(!rig.app.screen_text(0).contains("line 2:"), "{}", rig.app.screen_text(0));
+    }
+
+    #[test]
+    fn the_bar_stops_saying_a_message_is_on_its_way_once_enter_is_pressed() {
+        // seen 2026-12-04: "waiting for its input box" stood in the bar
+        // while alb was only looking at the box again after Enter
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let counting = "n=0; while IFS= read -r line; do n=$((n+1)); \
+                        printf 'line %s: [%s]\\n%s\\n› ' \"$n\" \"$line\" \"$rule\"; done";
+        let mut rig = boxed_codex(&dir, counting);
+        rig.app.set_timing(Timing { enter_again: Duration::from_secs(3), ..quick() });
+        rig.type_text("fix the flaky test");
+        rig.press(KeyCode::Enter);
+        rig.wait("the message to be sent", |app| app.screen_text(0).contains("line 1: [fix the flaky test]"));
+        assert_eq!(rig.app.view().placeholder, "type a message · alb picks the agent and model");
+    }
+
+    #[test]
+    fn a_message_the_cli_never_takes_stays_in_its_box_and_alb_says_so() {
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let deaf = "while IFS= read -r line; do [ -n \"$line\" ] && kept=\"$line\"; \
+                    printf '%s\\n› %s' \"$rule\" \"$kept\"; done";
+        let mut rig = boxed_codex(&dir, deaf);
+        rig.type_text("fix the flaky test");
+        rig.press(KeyCode::Enter);
+        rig.wait("alb to stop pressing", |app| app.view().status.contains("has not taken"));
+        assert_eq!(
+            rig.status(),
+            "codex has not taken your message · it is still in its box · press Enter there to send it"
+        );
+        // Enter was pressed four times in all, and the message is not also
+        // put back in the bar: it would be sent twice.
+        assert_eq!(rig.app.screen_text(0).matches("› fix the flaky test").count(), 5, "{}", rig.app.screen_text(0));
+        assert_eq!(rig.app.prompt_text(), "");
+        rig.rest(Duration::from_millis(700));
+        assert_eq!(rig.app.screen_text(0).matches("› fix the flaky test").count(), 5, "and no more after that");
+    }
+
+    #[test]
+    fn a_limit_met_by_a_command_of_the_cli_hands_nothing_over() {
+        // seen 2026-12-04: a shell line met agy's limit, and alb handed "the
+        // last request" to another agent, with a snapshot and a restart
+        let mut rig = Rig::echoing();
+        rig.open_prompt();
+        rig.type_text("/compact");
+        rig.press(KeyCode::Enter);
+        rig.wait("the command", |app| app.screen_text(0).matches("/compact").count() == 2);
+        rig.limit("one");
+        assert!(rig.app.handoff.is_none(), "{}", rig.status());
+        assert_eq!(rig.status(), "⚠ one hit its limit · that was a command of its own, so nothing was handed over");
+    }
+
+    #[test]
+    fn a_limit_on_the_model_agy_chose_itself_takes_out_that_family_alone() {
+        // seen 2026-12-04: agy runs the model it was last set to when
+        // nobody names one. A refusal there said nothing of its other
+        // models, and alb took all of agy out for three days.
+        let dir = crate::workspace::testdir::TestDir::new("agy");
+        let body = "printf '%s\\n' '──────────────────────────────' '> ' '──────────────────────────────' \
+                    '? for shortcuts        auto · Gemini 4 Neon · high'\ncat";
+        let mut rig = Rig::new(vec![bash("one", "echo one-ready; cat"), fake_cli(dir.path(), "agy", body)]);
+        rig.key(KeyCode::Char('2'), KeyModifiers::ALT);
+        rig.wait("agy", |app| app.screen_text(1).contains("Gemini 4 Neon"));
+        // what agy's own usage command told alb at the start
+        let window = Window { minutes: 10_080, used_percent: 100.0, resets_at: epoch_now() + 3600 };
+        rig.signal(Signal::Usage { agent: "agy:gemini".into(), windows: vec![window] });
+        rig.limit("agy");
+        let now = epoch_now();
+        assert_eq!(rig.app.quotas.health("agy:gemini", now), Health::Cooling);
+        assert_eq!(rig.app.quotas.health("agy", now), Health::Ok, "its other models are not held back");
+    }
+
+    #[test]
+    fn a_family_is_read_off_agys_screen_only_when_agy_itself_reported_figures_for_it() {
+        // The last line of a question has the same shape as the line that
+        // names the model. A word from it must not become a family.
+        let dir = crate::workspace::testdir::TestDir::new("agy");
+        let body = "printf '%s\\n' 'Switch to another model?' '> Yes' '  No' \
+                    'up and down to move · enter to choose · esc to cancel'\ncat";
+        let mut rig = Rig::new(vec![bash("one", "echo one-ready; cat"), fake_cli(dir.path(), "agy", body)]);
+        rig.key(KeyCode::Char('2'), KeyModifiers::ALT);
+        rig.wait("agy", |app| app.screen_text(1).contains("esc to cancel"));
+        let window = Window { minutes: 10_080, used_percent: 100.0, resets_at: epoch_now() + 3600 };
+        rig.signal(Signal::Usage { agent: "agy:gemini".into(), windows: vec![window] });
+        rig.limit("agy");
+        assert_eq!(rig.app.quotas.families("agy"), ["gemini"], "nothing was filed under a word of the question");
+        assert_eq!(rig.app.quotas.health("agy", epoch_now()), Health::Cooling, "held against agy, as before");
+    }
+
+    #[test]
+    fn a_refusal_held_against_all_of_agy_spares_a_family_whose_own_figures_show_room() {
+        // A refusal on a model alb could not name is filed under the agent.
+        // It says nothing of a family that reports quota left.
+        let dir = crate::workspace::testdir::TestDir::new("agy");
+        let mut rig = Rig::new(vec![bash("one", "echo one-ready; cat"), fake_cli(dir.path(), "agy", "cat")]);
+        let window = Window { minutes: 300, used_percent: 7.0, resets_at: epoch_now() + 3600 };
+        rig.signal(Signal::Usage { agent: "agy:claude".into(), windows: vec![window] });
+        rig.limit("agy");
+        assert_eq!(rig.app.quotas.health("agy", epoch_now()), Health::Cooling);
+        let choice = |text: &str| Candidate::parse(text).unwrap();
+        assert_eq!(rig.app.unavailable(&choice("agy:claude-sonnet-5-5-medium")), None);
+        let other = rig.app.unavailable(&choice("agy:gemini-neon-high"));
+        assert!(other.is_some_and(|why| why.starts_with("is out of quota")), "nothing shows room there");
+    }
+
+    #[test]
+    fn a_follow_up_moves_to_another_agent_with_a_note_when_its_agent_cannot_run() {
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let mut rig = claude_and_codex(&dir);
+        say(&mut rig, "add rate limiting", 0);
+        rig.signal(Signal::Usage {
+            agent: "claude".into(),
+            windows: vec![Window { minutes: 300, used_percent: 100.0, resets_at: epoch_now() + 3600 }],
         });
 
         say(&mut rig, "now cover it with tests", 1);
         assert_eq!(rig.app.active(), 1);
-        assert_eq!(rig.status(), "› build → codex (more quota left than claude at 10%)");
+        assert!(rig.status().starts_with("› build → codex (claude is out of quota for another"), "{}", rig.status());
         let screen = rig.app.screen_text(1);
         assert!(screen.contains("another coding agent (claude)"), "{screen}");
         assert!(!rig.app.screen_text(0).contains("cover it with tests"));
     }
 
     #[test]
-    fn a_follow_up_can_change_model_without_leaving_the_conversation() {
+    fn real_work_after_a_quick_question_moves_the_conversation_to_a_bigger_model() {
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let (watch, seen) = watched();
+        let mut rig = Rig::auto(vec![fake_cli(dir.path(), "claude", CLAUDE_BOX)], watch);
+        rig.wait("claude", |app| app.screen_text(0).contains("❯"));
+        say(&mut rig, "fix the typo in the readme", 0);
+        rig.type_text("add rate limiting");
+        rig.press(KeyCode::Enter);
+        assert_eq!(rig.status(), "› build → claude·sonnet (same conversation · now on sonnet)");
+        rig.wait("the restart", |app| app.screen_text(0).contains("args: --model sonnet --resume abc"));
+        assert_eq!(*seen.lock().unwrap(), ["claude", "claude", "claude resumes abc"]);
+    }
+
+    #[test]
+    fn a_quick_question_in_a_conversation_does_not_restart_the_agent() {
+        // seen 2026-12-04: "what does it print?" restarted claude on its
+        // small model, and the next message restarted it again
         let dir = crate::workspace::testdir::TestDir::new("auto");
         let (watch, seen) = watched();
         let mut rig = Rig::auto(vec![fake_cli(dir.path(), "claude", CLAUDE_BOX)], watch);
         rig.wait("claude", |app| app.screen_text(0).contains("❯"));
         say(&mut rig, "add rate limiting", 0);
-        rig.type_text("fix the typo in the readme");
-        rig.press(KeyCode::Enter);
-        assert_eq!(rig.status(), "› routine → claude·haiku (same conversation · now on haiku)");
-        rig.wait("the restart", |app| app.screen_text(0).contains("args: --model haiku --resume abc"));
-        assert_eq!(*seen.lock().unwrap(), ["claude", "claude", "claude resumes abc"]);
+        say(&mut rig, "fix the typo in the readme", 0);
+        assert_eq!(rig.status(), "› routine → claude·sonnet (same conversation)");
+        assert_eq!(*seen.lock().unwrap(), ["claude", "claude"], "no restart for one small question");
     }
 
     #[test]
@@ -4172,19 +5466,38 @@ done"#;
     }
 
     #[test]
-    fn after_a_long_silence_the_next_message_is_a_new_task() {
+    fn after_a_long_silence_the_work_stays_where_it_was_when_nothing_is_gained_by_moving() {
+        // seen 2026-12-04: back from a break, the next message went to
+        // another agent, which knew nothing of the conversation
         let dir = crate::workspace::testdir::TestDir::new("auto");
         let mut rig = claude_and_codex(&dir);
         rig.app.set_timing(Timing { conversation_idle: Duration::from_millis(700), ..quick() });
         say(&mut rig, "@codex add rate limiting", 1);
 
-        // nobody says anything for a while: that conversation is over, and
-        // the next message goes wherever the router would send a new task
+        rig.rest(Duration::from_millis(800));
+        say(&mut rig, "write the release notes", 1);
+        assert_eq!(rig.app.active(), 1);
+        assert_eq!(rig.status(), "› build → codex (same conversation)");
+    }
+
+    #[test]
+    fn after_a_long_silence_the_next_task_leaves_an_agent_that_is_far_behind() {
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let mut rig = claude_and_codex(&dir);
+        rig.app.set_timing(Timing { conversation_idle: Duration::from_millis(700), ..quick() });
+        say(&mut rig, "@codex add rate limiting", 1);
+        rig.signal(Signal::Usage {
+            agent: "codex".into(),
+            windows: vec![Window { minutes: 10080, used_percent: 87.0, resets_at: epoch_now() + 5 * 24 * 3600 + 30 }],
+        });
+
+        // nobody says anything for a while: the next message may be a new
+        // task, and codex is being used up far faster than its week allows
         rig.rest(Duration::from_millis(800));
         say(&mut rig, "write the release notes", 0);
         assert_eq!(rig.app.active(), 0);
-        assert!(rig.status().starts_with("› build → claude·sonnet (first choice for build work"), "{}", rig.status());
-        // the earlier talk was with codex, and claude is told where to look
+        assert_eq!(rig.status(), "› build → claude·sonnet (codex is 87% used with 5d to go · started on sonnet)");
+        // the earlier talk was with codex, and claude is told about it
         let screen = rig.app.screen_text(0);
         assert!(screen.contains("another coding agent (codex)"), "{screen}");
     }
@@ -4210,6 +5523,118 @@ done"#;
         rig.type_text("now cover it with tests");
         rig.press(KeyCode::Enter);
         assert_eq!(rig.status(), "› build → codex (same conversation)");
+    }
+
+    // ---- what Enter will do, said before it is pressed -----------------------
+
+    #[test]
+    fn the_status_line_says_where_a_message_will_go_while_it_is_typed() {
+        // seen 2026-12-04: the choice showed only after Enter, when the
+        // message was already on its way to an agent nobody expected
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let mut rig = claude_and_codex(&dir);
+        assert_eq!(rig.status(), "› / commands · @ an agent or model · ↑ earlier messages");
+        rig.type_text("add rate limiting");
+        assert_eq!(rig.status(), "↵ build → claude·sonnet (first choice for build work)");
+        assert_eq!(rig.app.active(), 0, "nothing is sent or shown yet");
+        rig.press(KeyCode::Enter);
+        assert_eq!(rig.status(), "› build → claude·sonnet (first choice for build work · started on sonnet)");
+    }
+
+    #[test]
+    fn the_preview_follows_what_is_in_the_bar() {
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let mut rig = claude_and_codex(&dir);
+        rig.type_text("fix the typo in the readme");
+        assert_eq!(rig.status(), "↵ routine → claude·haiku (first choice for routine work)");
+        for _ in 0.."fix the typo in the readme".len() {
+            rig.press(KeyCode::Backspace);
+        }
+        assert_eq!(
+            rig.status(),
+            "› / commands · @ an agent or model · ↑ earlier messages",
+            "an empty bar sends nothing"
+        );
+        rig.type_text("@codex add rate limiting");
+        assert_eq!(rig.status(), "↵ build → codex (you asked for codex)");
+    }
+
+    #[test]
+    fn a_follow_up_is_shown_as_staying_where_the_conversation_is() {
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let mut rig = claude_and_codex(&dir);
+        say(&mut rig, "@codex add rate limiting", 1);
+        assert_eq!(rig.status(), "› build → codex (you asked for codex)");
+        rig.type_text("now cover it with tests");
+        assert_eq!(rig.status(), "↵ build → codex (same conversation)");
+    }
+
+    #[test]
+    fn a_message_about_to_leave_the_agent_on_screen_says_so_and_how_to_keep_it_there() {
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let mut rig = claude_and_codex(&dir);
+        rig.app.set_timing(Timing { conversation_idle: Duration::from_millis(700), ..quick() });
+        say(&mut rig, "@codex add rate limiting", 1);
+        rig.signal(Signal::Usage {
+            agent: "codex".into(),
+            windows: vec![Window { minutes: 10080, used_percent: 87.0, resets_at: epoch_now() + 5 * 24 * 3600 + 30 }],
+        });
+        rig.rest(Duration::from_millis(800));
+        rig.type_text("write the release notes");
+        assert_eq!(rig.status(), "↵ build → claude·sonnet (codex is 87% used with 5d to go) · @codex keeps it here");
+        assert_eq!(rig.app.active(), 1, "codex stays on screen until Enter");
+    }
+
+    #[test]
+    fn a_message_that_must_leave_an_agent_out_of_quota_offers_no_way_to_stay() {
+        let dir = crate::workspace::testdir::TestDir::new("auto");
+        let mut rig = claude_and_codex(&dir);
+        say(&mut rig, "add rate limiting", 0);
+        rig.signal(Signal::Usage {
+            agent: "claude".into(),
+            windows: vec![Window { minutes: 300, used_percent: 100.0, resets_at: epoch_now() + 3600 + 30 }],
+        });
+        rig.type_text("now cover it with tests");
+        assert_eq!(rig.status(), "↵ build → codex (claude is out of quota for another 1h)");
+    }
+
+    #[test]
+    fn the_preview_names_the_model_that_will_really_run() {
+        let dir = crate::workspace::testdir::TestDir::new("fake");
+        let mut spec = fake_cli(dir.path(), "claude", CLAUDE_BOX);
+        spec.args = vec!["--model".into(), "opus".into()];
+        let mut rig = Rig::with(vec![spec], None);
+        rig.wait("claude", |app| app.screen_text(0).contains("❯"));
+        rig.open_prompt();
+        rig.type_text("fix the typo in the readme");
+        assert_eq!(
+            rig.status(),
+            "↵ routine → claude (first choice for routine work · model not changed: the config fixes its model)"
+        );
+    }
+
+    #[test]
+    fn a_command_of_albs_own_is_not_shown_as_a_message() {
+        let mut rig = Rig::echoing();
+        rig.open_prompt();
+        rig.type_text("/usage");
+        assert!(!rig.status().starts_with('↵'), "{}", rig.status());
+        rig.press(KeyCode::Enter);
+        rig.press(KeyCode::Esc);
+        rig.open_prompt();
+        rig.type_text("add rate limiting");
+        assert_eq!(rig.status(), "↵ build → one (first choice for build work)");
+    }
+
+    #[test]
+    fn the_preview_says_so_when_nobody_can_take_the_message() {
+        let mut rig = Rig::echoing();
+        rig.limit("one");
+        rig.limit("two");
+        rig.press(KeyCode::Esc);
+        rig.open_prompt();
+        rig.type_text("add rate limiting");
+        assert_eq!(rig.status(), "↵ no agent can take this right now · /usage shows why");
     }
 
     #[test]
@@ -4298,5 +5723,596 @@ done"#;
         rig.press(KeyCode::Enter);
         rig.settle();
         assert!(!rig.app.screen_text(0).contains("building-now"));
+    }
+
+    // ---- a person at the keyboard ----------------------------------------
+
+    use crate::ui::TabNote;
+    use crate::workspace::testdir::TestDir;
+
+    /// A fake claude whose input box is up, and which shows what it is sent.
+    fn ready_claude(dir: &TestDir) -> Rig {
+        let mut rig = auto_claude(dir, CLAUDE_BOX);
+        rig.settle();
+        rig
+    }
+
+    #[test]
+    fn a_slash_goes_straight_to_the_agent_so_its_own_menu_shows() {
+        let dir = TestDir::new("slash");
+        let mut rig = ready_claude(&dir);
+        rig.type_text("/");
+        assert!(rig.status().contains("/usage") && rig.status().contains("/quit"), "{}", rig.status());
+        rig.type_text("comp");
+        rig.wait("the keys", |app| app.screen_text(0).contains("/comp"));
+        assert_eq!(rig.app.prompt_text(), "", "nothing of it is kept in the bar");
+        assert!(!rig.app.view().prompt_focused, "the cursor is in the agent's own box");
+        assert!(rig.app.view().placeholder.contains("claude's"), "{}", rig.app.view().placeholder);
+        assert!(rig.status().contains("claude's own command"), "{}", rig.status());
+
+        rig.press(KeyCode::Enter);
+        assert_eq!(rig.app.focus(), Focus::Prompt, "after the command typing is alb's again");
+        rig.type_text("next");
+        assert_eq!(rig.app.prompt_text(), "next");
+    }
+
+    #[test]
+    fn a_command_of_albs_typed_after_a_slash_is_taken_back_and_run_by_alb() {
+        let dir = TestDir::new("slash");
+        let mut rig = ready_claude(&dir);
+        rig.type_text("/usage");
+        rig.wait("the keys", |app| app.screen_text(0).contains("/usage"));
+        assert!(rig.status().contains("alb's /usage"), "{}", rig.status());
+        rig.press(KeyCode::Enter);
+        assert!(panel(&rig).is_some(), "alb's own usage page");
+        rig.press(KeyCode::Esc);
+        rig.wait("the command to be taken back", |app| !app.screen_text(0).contains("/usage"));
+        assert_eq!(rig.app.focus(), Focus::Prompt);
+        assert_eq!(rig.app.prompt_text(), "");
+    }
+
+    #[test]
+    fn deleting_the_slash_gives_typing_back_to_the_bar() {
+        let dir = TestDir::new("slash");
+        let mut rig = ready_claude(&dir);
+        rig.type_text("/");
+        assert_eq!(rig.app.focus(), Focus::Agent);
+        rig.press(KeyCode::Backspace);
+        assert_eq!(rig.app.focus(), Focus::Prompt);
+        rig.type_text("hello");
+        assert_eq!(rig.app.prompt_text(), "hello");
+        rig.wait("the slash to be gone", |app| !app.screen_text(0).contains('/'));
+        assert!(!rig.app.tabs[0].used, "nothing was said to the agent, so no conversation has begun");
+    }
+
+    #[test]
+    fn a_command_given_up_says_nothing_to_the_agent() {
+        // a conversation that has begun keeps later messages with its
+        // agent; a command that was never sent must not begin one
+        let dir = TestDir::new("slash");
+        let mut rig = ready_claude(&dir);
+        rig.type_text("/co");
+        rig.press(KeyCode::Esc);
+        assert!(!rig.app.tabs[0].used, "taken back with Esc");
+
+        rig.type_text("/co");
+        rig.press(KeyCode::Down);
+        rig.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(rig.app.focus(), Focus::Prompt);
+        assert!(!rig.app.tabs[0].used, "cleared by the agent itself on ctrl+c");
+
+        rig.type_text("/co");
+        rig.press(KeyCode::Down);
+        rig.press(KeyCode::Esc);
+        assert!(!rig.app.tabs[0].used, "its menu closed with Esc");
+        assert_eq!(rig.app.focus(), Focus::Agent, "what is left in its input box is for the user to deal with");
+        let bar = rig.app.view().placeholder;
+        assert!(bar.contains("straight to claude"), "{bar}");
+    }
+
+    #[test]
+    fn escape_takes_a_half_typed_command_back() {
+        let dir = TestDir::new("slash");
+        let mut rig = ready_claude(&dir);
+        rig.type_text("/co");
+        rig.wait("the keys", |app| app.screen_text(0).contains("/co"));
+        rig.press(KeyCode::Esc);
+        assert_eq!(rig.app.focus(), Focus::Prompt);
+        rig.wait("it to be taken back", |app| !app.screen_text(0).contains("/co"));
+        assert!(!rig.app.screen_text(0).contains("^["), "the Esc itself is alb's");
+    }
+
+    #[test]
+    fn a_file_path_typed_after_a_slash_comes_back_to_the_bar_as_a_message() {
+        let dir = TestDir::new("slash");
+        let mut rig = ready_claude(&dir);
+        rig.type_text("/tmp");
+        rig.wait("the keys", |app| app.screen_text(0).contains("/tmp"));
+        assert_eq!(rig.app.focus(), Focus::Agent, "so far it may be a command");
+        rig.type_text("/shot.png what is wrong here");
+        assert_eq!(rig.app.prompt_text(), "/tmp/shot.png what is wrong here", "a second slash makes it a path");
+        assert_eq!(rig.app.focus(), Focus::Prompt);
+        rig.wait("the start of it to be taken back", |app| !app.screen_text(0).contains("/tmp"));
+        rig.press(KeyCode::Enter);
+        assert!(rig.status().contains("→ claude"), "{}", rig.status());
+    }
+
+    #[test]
+    fn ctrl_c_takes_a_half_typed_command_back_and_quits_nothing() {
+        let dir = TestDir::new("slash");
+        let mut rig = ready_claude(&dir);
+        rig.type_text("/comp");
+        rig.wait("the keys", |app| app.screen_text(0).contains("/comp"));
+        rig.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(rig.app.focus(), Focus::Prompt);
+        rig.wait("it to be taken back", |app| !app.screen_text(0).contains("/comp"));
+        assert!(!rig.status().contains("again to quit"), "{}", rig.status());
+        rig.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!rig.app.should_quit(), "the first press only cleared what was typed");
+        assert!(rig.status().contains("again to quit"), "{}", rig.status());
+    }
+
+    #[test]
+    fn a_new_line_in_a_command_leaves_it_with_the_agent() {
+        // alb counts the characters it would have to delete. A line break
+        // typed into the agent's box is one it cannot count on deleting.
+        let dir = TestDir::new("slash");
+        let mut rig = ready_claude(&dir);
+        rig.type_text("/usage");
+        rig.wait("the keys", |app| app.screen_text(0).contains("/usage"));
+        rig.key(KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(rig.app.focus(), Focus::Agent, "a new line does not send");
+        rig.press(KeyCode::Enter);
+        assert!(panel(&rig).is_none(), "the agent got the command, alb did not run its own");
+        assert_eq!(rig.app.focus(), Focus::Prompt);
+    }
+
+    #[test]
+    fn once_the_agents_menu_was_used_the_command_is_the_agents_to_run() {
+        let dir = TestDir::new("slash");
+        let mut rig = ready_claude(&dir);
+        rig.type_text("/usage");
+        rig.press(KeyCode::Down);
+        rig.wait("the arrow", |app| app.screen_text(0).contains("^[[B"));
+        rig.press(KeyCode::Enter);
+        assert!(panel(&rig).is_none(), "not alb's usage page: the agent's menu had the last word");
+        assert_eq!(rig.app.focus(), Focus::Prompt);
+    }
+
+    #[test]
+    fn switching_tabs_takes_a_half_typed_command_back() {
+        let dir = TestDir::new("slash");
+        let agents = vec![fake_cli(dir.path(), "claude", CLAUDE_BOX), bash("shell", "echo shell-ready; cat")];
+        let mut rig = Rig::auto(agents, None);
+        rig.wait("claude", |app| app.screen_text(0).contains("❯"));
+        rig.settle();
+        rig.type_text("/co");
+        rig.wait("the keys", |app| app.screen_text(0).contains("/co"));
+        rig.key(KeyCode::Right, KeyModifiers::SHIFT);
+        assert_eq!(rig.app.active(), 1);
+        rig.wait("it to be taken back", |app| !app.screen_text(0).contains("/co"));
+        rig.key(KeyCode::Left, KeyModifiers::SHIFT);
+        assert_eq!(rig.app.focus(), Focus::Prompt, "back on claude, typing is alb's as always");
+    }
+
+    #[test]
+    fn a_slash_stays_in_the_bar_while_the_agent_has_no_input_box() {
+        let dir = TestDir::new("slash");
+        let slow = format!("sleep 5; {CLAUDE_BOX}");
+        let mut rig = Rig::auto(vec![fake_cli(dir.path(), "claude", &slow)], None);
+        rig.type_text("/us");
+        assert_eq!(rig.app.prompt_text(), "/us");
+        assert!(rig.status().contains("alb's own: /usage"), "{}", rig.status());
+        rig.press(KeyCode::Tab);
+        assert_eq!(rig.app.prompt_text(), "/usage ", "tab completes the name");
+        rig.press(KeyCode::Enter);
+        assert!(panel(&rig).is_some());
+    }
+
+    #[test]
+    fn a_file_path_at_the_start_of_a_message_is_a_task_like_any_other() {
+        let dir = TestDir::new("slash");
+        let mut rig = ready_claude(&dir);
+        rig.app.handle(AppEvent::Term(Event::Paste("/tmp/shot.png what is wrong here".into())));
+        assert_eq!(rig.app.prompt_text(), "/tmp/shot.png what is wrong here", "a pasted slash is text for the bar");
+        rig.press(KeyCode::Enter);
+        assert!(rig.status().contains("→ claude"), "{}", rig.status());
+    }
+
+    #[test]
+    fn the_up_arrow_brings_earlier_messages_back_into_the_bar() {
+        let dir = TestDir::new("history");
+        let mut rig = ready_claude(&dir);
+        rig.type_text("first task");
+        rig.press(KeyCode::Enter);
+        rig.wait("the first task", |app| app.screen_text(0).contains("first task"));
+        rig.settle();
+        rig.type_text("second task");
+        rig.press(KeyCode::Enter);
+        rig.wait("the second task", |app| app.screen_text(0).contains("second task"));
+        rig.settle();
+
+        rig.type_text("dra");
+        rig.press(KeyCode::Up);
+        assert_eq!(rig.app.prompt_text(), "second task");
+        rig.press(KeyCode::Up);
+        assert_eq!(rig.app.prompt_text(), "first task");
+        rig.press(KeyCode::Up);
+        assert_eq!(rig.app.prompt_text(), "first task", "there is nothing older");
+        rig.press(KeyCode::Down);
+        rig.press(KeyCode::Down);
+        assert_eq!(rig.app.prompt_text(), "dra", "what was being typed comes back");
+        assert!(!rig.app.screen_text(0).contains("^[[A"), "the agent saw none of the arrows");
+    }
+
+    #[test]
+    fn up_in_the_empty_bar_is_albs_even_before_anything_was_sent() {
+        // the CLI's own history would land in its input box, where alb's
+        // next message would be pasted on top of it
+        let dir = TestDir::new("history");
+        let mut rig = ready_claude(&dir);
+        rig.press(KeyCode::Up);
+        rig.settle();
+        assert!(!rig.app.screen_text(0).contains("^[[A"));
+        assert!(rig.status().contains("no earlier messages"), "{}", rig.status());
+    }
+
+    /// A fake claude with one message already sent, so there is something
+    /// for the up arrow to bring back.
+    fn claude_with_one_message(dir: &TestDir) -> Rig {
+        let mut rig = ready_claude(dir);
+        rig.type_text("first task");
+        rig.press(KeyCode::Enter);
+        rig.wait("the first task", |app| app.screen_text(0).contains("first task"));
+        rig.settle();
+        rig
+    }
+
+    #[test]
+    fn the_up_arrow_brings_back_messages_and_not_albs_own_short_commands() {
+        // after a restart the last thing typed was /quit; what is wanted
+        // back is the last message
+        let dir = TestDir::new("history");
+        let mut rig = claude_with_one_message(&dir);
+        for command in ["/usage", "/help", "/pin claude", "/unpin"] {
+            rig.app.handle(AppEvent::Term(Event::Paste(command.into())));
+            rig.press(KeyCode::Enter);
+            rig.press(KeyCode::Esc);
+        }
+        assert_eq!(rig.app.prompt_text(), "");
+        rig.press(KeyCode::Up);
+        assert_eq!(rig.app.prompt_text(), "first task");
+        rig.press(KeyCode::Up);
+        assert_eq!(rig.app.prompt_text(), "first task", "nothing older");
+    }
+
+    #[test]
+    fn a_loop_and_a_command_of_the_agents_are_worth_bringing_back() {
+        let dir = TestDir::new("history");
+        let mut rig = ready_claude(&dir);
+        rig.app.handle(AppEvent::Term(Event::Paste("/compact".into())));
+        rig.press(KeyCode::Enter);
+        rig.wait("the command", |app| app.screen_text(0).contains("/compact"));
+        rig.settle();
+        rig.app.handle(AppEvent::Term(Event::Paste("/loop every 10m: run the tests".into())));
+        rig.press(KeyCode::Enter);
+        rig.press(KeyCode::Up);
+        assert_eq!(rig.app.prompt_text(), "/loop every 10m: run the tests");
+        rig.press(KeyCode::Up);
+        assert_eq!(rig.app.prompt_text(), "/compact");
+    }
+
+    #[test]
+    fn while_a_list_of_the_agents_is_walked_the_up_arrow_goes_to_it_too() {
+        // the left arrow opens a list in Claude Code with its input box
+        // still on screen; up and down move in that list
+        let dir = TestDir::new("arrows");
+        let mut rig = claude_with_one_message(&dir);
+        rig.press(KeyCode::Left);
+        rig.wait("the left arrow", |app| app.screen_text(0).contains("^[[D"));
+        rig.press(KeyCode::Up);
+        rig.wait("the up arrow", |app| app.screen_text(0).contains("^[[A"));
+        assert_eq!(rig.app.prompt_text(), "", "not a moment to bring an earlier message back");
+
+        // any other key ends the walk: here Esc, which closes such a list
+        rig.press(KeyCode::Esc);
+        rig.press(KeyCode::Up);
+        assert_eq!(rig.app.prompt_text(), "first task");
+    }
+
+    #[test]
+    fn an_arrow_pressed_a_while_ago_no_longer_claims_the_up_arrow() {
+        let dir = TestDir::new("arrows");
+        let mut rig = claude_with_one_message(&dir);
+        rig.app.timing.arrows_stay = Duration::from_millis(60);
+        rig.press(KeyCode::Left);
+        rig.rest(Duration::from_millis(140));
+        rig.press(KeyCode::Up);
+        assert_eq!(rig.app.prompt_text(), "first task");
+    }
+
+    #[test]
+    fn one_down_too_many_on_the_way_out_of_history_stays_with_alb() {
+        // passed on, it would make the next up arrow the agent's, and the
+        // agent would put its own earlier message into its input box
+        let dir = TestDir::new("arrows");
+        let mut rig = claude_with_one_message(&dir);
+        rig.press(KeyCode::Up);
+        assert_eq!(rig.app.prompt_text(), "first task");
+        rig.press(KeyCode::Down);
+        assert_eq!(rig.app.prompt_text(), "");
+        rig.press(KeyCode::Down);
+        rig.settle();
+        assert!(!rig.app.screen_text(0).contains("^[[B"), "the agent did not get it");
+        rig.press(KeyCode::Up);
+        assert_eq!(rig.app.prompt_text(), "first task", "the arrows are still alb's");
+
+        rig.press(KeyCode::Down);
+        rig.press(KeyCode::Down);
+        rig.press(KeyCode::Down);
+        rig.wait("a third press, which is meant for the agent", |app| app.screen_text(0).contains("^[[B"));
+    }
+
+    #[test]
+    fn arrows_move_inside_a_message_of_several_lines_before_they_reach_for_history() {
+        let dir = TestDir::new("history");
+        let mut rig = ready_claude(&dir);
+        rig.app.handle(AppEvent::Term(Event::Paste("one\ntwo".into())));
+        rig.press(KeyCode::Up);
+        rig.press(KeyCode::Char('X'));
+        assert_eq!(rig.app.prompt_text(), "oneX\ntwo");
+        rig.press(KeyCode::Down);
+        rig.press(KeyCode::Char('Y'));
+        assert_eq!(rig.app.prompt_text(), "oneX\ntwoY");
+        rig.key(KeyCode::Char('j'), CTRL);
+        rig.press(KeyCode::Char('Z'));
+        assert_eq!(rig.app.prompt_text(), "oneX\ntwoY\nZ", "ctrl+j starts a new line too");
+    }
+
+    #[test]
+    fn help_is_a_page_of_its_own_that_fits_a_small_screen() {
+        let mut rig = Rig::echoing();
+        rig.open_prompt();
+        rig.type_text("/help");
+        rig.press(KeyCode::Enter);
+        let lines = panel(&rig).expect("the help page");
+        let text = lines.join("\n");
+        assert!(lines[0].contains("alb"), "{text}");
+        for word in ["@", "/pin", "ctrl+\\", "/usage", "/quit", "shift+←", "/loop every", "tab completes"] {
+            assert!(text.contains(word), "{word} is missing from\n{text}");
+        }
+        assert!(lines.iter().all(|line| line.chars().count() <= 78), "every line fits 80 columns:\n{text}");
+        assert!(!text.contains("more ·"), "all of it shows on a screen of 24 rows:\n{text}");
+        assert!(lines.last().is_some_and(|line| line.contains("/quit")), "{text}");
+        // The key that closes the page does nothing else, and the bar
+        // says so instead of asking for a message.
+        let bar = rig.app.view().placeholder;
+        assert!(bar.contains("closes") && !bar.contains("scroll"), "{bar}");
+        rig.press(KeyCode::Char('x'));
+        assert!(panel(&rig).is_none(), "any key closes it");
+        assert_eq!(rig.app.prompt_text(), "");
+    }
+
+    #[test]
+    fn help_fits_a_screen_of_24_rows_when_typing_goes_through_alb_too() {
+        let dir = TestDir::new("help");
+        let mut rig = ready_claude(&dir);
+        rig.type_text("/help");
+        rig.press(KeyCode::Enter);
+        let lines = panel(&rig).expect("the help page");
+        let text = lines.join("\n");
+        for word in ["shift+enter", "/loop every", "tab completes", "its own menu", "↑ ↓"] {
+            assert!(text.contains(word), "{word} is missing from\n{text}");
+        }
+        // what is new to someone who knows the CLIs: the choice shows
+        // before Enter, and the usage page says where a task would go
+        for word in ["shown as you type", "who gets a new task", "a line for its shell"] {
+            assert!(text.contains(word), "{word} is missing from\n{text}");
+        }
+        assert!(lines.iter().all(|line| line.chars().count() <= 78), "every line fits 80 columns:\n{text}");
+        assert!(!text.contains("more ·"), "all of it shows on a screen of 24 rows:\n{text}");
+        assert!(lines.last().is_some_and(|line| line.contains("/quit")), "{text}");
+    }
+
+    #[test]
+    fn the_bottom_lines_say_what_can_be_typed_and_where_help_is() {
+        let dir = TestDir::new("idle");
+        let mut rig = ready_claude(&dir);
+        let view = rig.app.view();
+        assert!(view.placeholder.contains("alb picks the agent and model"), "{}", view.placeholder);
+        for sign in ["/", "@", "↑"] {
+            assert!(view.status.contains(sign), "{sign} is missing from {}", view.status);
+        }
+        assert!(!view.status.contains("picks the agent"), "said once is enough: {}", view.status);
+        assert!(view.hint.starts_with("/help"), "{}", view.hint);
+
+        rig.type_text("first task");
+        rig.press(KeyCode::Enter);
+        rig.wait("the task", |app| app.screen_text(0).contains("first task"));
+        rig.settle();
+        let view = rig.app.view();
+        assert!(view.status.contains("→ claude"), "{}", view.status);
+        assert!(view.hint.starts_with("/help"), "help is one key away at any time: {}", view.hint);
+    }
+
+    #[test]
+    fn a_page_taller_than_the_screen_scrolls_with_the_arrows() {
+        let mut rig = Rig::echoing();
+        rig.app.handle(AppEvent::Term(Event::Resize(80, 10)));
+        rig.open_prompt();
+        rig.type_text("/help");
+        rig.press(KeyCode::Enter);
+        let first = panel(&rig).expect("the help page");
+        assert_eq!(first.len(), 7, "as many lines as the agent's screen has rows");
+        assert!(first[6].contains("more"), "{:?}", first[6]);
+        let bar = rig.app.view().placeholder;
+        assert!(bar.contains("scroll") && bar.contains("closes"), "{bar}");
+
+        rig.press(KeyCode::Down);
+        let second = panel(&rig).expect("still open: the arrow scrolled it");
+        assert_eq!(second[0], first[1]);
+        rig.press(KeyCode::Up);
+        assert_eq!(panel(&rig).expect("still open")[0], first[0]);
+        rig.press(KeyCode::End);
+        let last = panel(&rig).expect("still open");
+        assert!(last[6].contains("/quit"), "the end of the page: {:?}", last[6]);
+        rig.mouse(MouseEventKind::ScrollUp, 10, 4);
+        assert_ne!(panel(&rig).expect("the wheel scrolls it too")[6], last[6]);
+        rig.press(KeyCode::Char('q'));
+        assert!(panel(&rig).is_none());
+    }
+
+    #[test]
+    fn shift_and_an_arrow_shows_the_tab_to_the_left_or_right() {
+        let mut rig = Rig::echoing();
+        rig.key(KeyCode::Right, KeyModifiers::SHIFT);
+        assert_eq!(rig.app.active(), 1);
+        rig.key(KeyCode::Right, KeyModifiers::SHIFT);
+        assert_eq!(rig.app.active(), 0, "after the last tab comes the first");
+        rig.key(KeyCode::Left, KeyModifiers::SHIFT);
+        assert_eq!(rig.app.active(), 1);
+    }
+
+    #[test]
+    fn tab_and_pin_on_their_own_mean_the_next_tab_and_this_agent() {
+        let mut rig = Rig::echoing();
+        rig.open_prompt();
+        rig.type_text("/tab");
+        rig.press(KeyCode::Enter);
+        assert_eq!(rig.app.active(), 1);
+        rig.open_prompt();
+        rig.type_text("/pin");
+        rig.press(KeyCode::Enter);
+        assert!(rig.status().contains("pinned to two"), "{}", rig.status());
+    }
+
+    #[test]
+    fn typing_an_at_lists_agents_and_tab_completes_the_name() {
+        let mut rig = Rig::echoing();
+        rig.open_prompt();
+        rig.type_text("@");
+        assert!(rig.status().contains("@one") && rig.status().contains("@two"), "{}", rig.status());
+        rig.type_text("tw");
+        rig.press(KeyCode::Tab);
+        assert_eq!(rig.app.prompt_text(), "@two ");
+        assert_eq!(rig.app.active(), 0, "tab completed the name and did not change tabs");
+        assert!(!rig.status().contains("@one"), "the list goes once the name is whole: {}", rig.status());
+    }
+
+    /// Two agents; the second works for most of a second after its first line.
+    fn one_idle_one_busy() -> Rig {
+        let busy = "echo two-ready; read line; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do echo tick$i; sleep 0.05; done; echo all-done; cat";
+        let mut rig = Rig::new(vec![bash("one", "echo one-ready; cat"), bash("two", busy)]);
+        rig.wait("one", |app| app.screen_text(0).contains("one-ready"));
+        rig.key(KeyCode::Char('2'), KeyModifiers::ALT);
+        rig.wait("two", |app| app.screen_text(1).contains("two-ready"));
+        rig.type_text("go");
+        rig.press(KeyCode::Enter);
+        rig.key(KeyCode::Char('1'), KeyModifiers::ALT);
+        rig
+    }
+
+    #[test]
+    fn a_tab_out_of_view_says_when_its_agent_is_working_and_when_it_is_done() {
+        let mut rig = one_idle_one_busy();
+        rig.wait("the working mark", |app| app.view().tabs[1].note == TabNote::Working);
+        rig.wait("the finished mark", |app| app.view().tabs[1].note == TabNote::Finished);
+        assert!(rig.app.screen_text(1).contains("all-done"));
+        assert_eq!(rig.app.view().tabs[0].note, TabNote::Quiet);
+        rig.key(KeyCode::Char('2'), KeyModifiers::ALT);
+        assert_eq!(rig.app.view().tabs[1].note, TabNote::Quiet, "looked at: nothing left to say");
+    }
+
+    #[test]
+    fn the_app_asks_to_be_woken_when_a_working_agent_falls_silent() {
+        // the real main loop sleeps until `next_deadline`; without a
+        // wake-up the mark would say "working" until the next key press
+        let mut rig = one_idle_one_busy();
+        let give_up = Instant::now() + Duration::from_secs(8);
+        while rig.app.view().tabs[1].note != TabNote::Finished {
+            assert!(Instant::now() < give_up, "never woken to notice that the agent is done");
+            let wait = rig
+                .app
+                .next_deadline()
+                .map_or(Duration::from_secs(10), |at| at.saturating_duration_since(Instant::now()));
+            if let Ok(event) = rig.rx.recv_timeout(wait) {
+                rig.app.handle(event);
+            }
+            rig.app.tick(Instant::now());
+        }
+    }
+
+    #[test]
+    fn a_tab_out_of_view_says_when_its_agent_is_asking_something() {
+        let dir = TestDir::new("notes");
+        let agents =
+            vec![fake_cli(dir.path(), "claude", ASKS_AFTER_FIRST_LINE), bash("shell", "echo shell-ready; cat")];
+        let mut rig = Rig::auto(agents, None);
+        rig.wait("claude", |app| app.screen_text(0).contains("❯"));
+        rig.type_text("go");
+        rig.press(KeyCode::Enter);
+        rig.wait("the question", |app| app.screen_text(0).contains("Allow this command?"));
+        rig.key(KeyCode::Char('2'), KeyModifiers::ALT);
+        rig.wait("the mark", |app| app.view().tabs[0].note == TabNote::Asking);
+    }
+
+    #[test]
+    fn a_message_on_its_way_is_shown_in_the_bar_until_the_agent_has_it() {
+        let dir = TestDir::new("outbox");
+        let slow = format!("sleep 0.6; {CLAUDE_BOX}");
+        let mut rig = Rig::auto(vec![fake_cli(dir.path(), "claude", &slow)], None);
+        rig.type_text("fix the flaky test");
+        rig.press(KeyCode::Enter);
+        let shown = rig.app.view().placeholder;
+        assert!(shown.contains("fix the flaky test") && shown.contains("claude"), "{shown}");
+        rig.wait("the task", |app| app.screen_text(0).contains("fix the flaky test"));
+        rig.settle();
+        assert!(!rig.app.view().placeholder.contains("fix the flaky test"), "{}", rig.app.view().placeholder);
+    }
+
+    #[test]
+    fn usage_has_a_short_wording_for_a_narrow_screen() {
+        let mut rig = Rig::echoing();
+        let window = |used| Window { minutes: 300, used_percent: used, resets_at: epoch_now() + 7800 };
+        rig.signal(Signal::Usage { agent: "one".into(), windows: vec![window(40.0)] });
+        rig.signal(Signal::Usage { agent: "two".into(), windows: vec![window(70.0)] });
+        let shown: Vec<String> = rig.app.view().usage.iter().map(|wording| ui::usage_words(wording)).collect();
+        assert_eq!(shown, ["one ▄ 40% · two ▆ 70%", "one ▄ 40%"]);
+    }
+
+    #[test]
+    fn a_subscription_that_is_refused_reads_100_percent() {
+        // asked for on 2026-12-04: "out" in the readout was not understood,
+        // and a full gauge at 100% needs no explaining
+        let mut rig = Rig::echoing();
+        let window = Window { minutes: 300, used_percent: 80.0, resets_at: epoch_now() + 3600 };
+        rig.signal(Signal::Usage { agent: "one".into(), windows: vec![window] });
+        rig.limit("one");
+        let view = rig.app.view();
+        assert_eq!(ui::usage_words(&view.usage[0]), "one █ 100%");
+        assert_eq!(view.usage[0][0].standing, Standing::Out);
+    }
+
+    #[test]
+    fn the_readout_says_when_a_subscription_will_not_last_its_window() {
+        let mut rig = Rig::echoing();
+        // a fifth of the week's quota gone in its first day
+        let window = Window { minutes: 10_080, used_percent: 20.0, resets_at: epoch_now() + 6 * 86_400 };
+        rig.signal(Signal::Usage { agent: "one".into(), windows: vec![window] });
+        assert_eq!(rig.app.view().usage[0][0].standing, Standing::Early);
+    }
+
+    #[test]
+    fn a_click_on_any_row_of_a_tall_message_puts_typing_in_the_bar() {
+        let mut rig = Rig::echoing();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        rig.open_prompt();
+        rig.app.handle(AppEvent::Term(Event::Paste("one\ntwo\nthree".into())));
+        rig.press(KeyCode::Esc);
+        assert_eq!(rig.app.focus(), Focus::Agent);
+        terminal.draw(|frame| rig.app.draw(frame)).unwrap();
+        // the bar is three rows tall: rows 20 to 22 of 24
+        rig.mouse(MouseEventKind::Down(MouseButton::Left), 30, 20);
+        assert_eq!(rig.app.focus(), Focus::Prompt);
     }
 }

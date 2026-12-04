@@ -1,5 +1,7 @@
 //! Drawing: a tab line, the active agent's screen, the ALB prompt bar and a
-//! status line.
+//! status line. The prompt bar is one row until the message needs more;
+//! then it grows upward over the bottom of the agent's screen, which keeps
+//! its size.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -8,8 +10,9 @@ use ratatui::style::{Color, Modifier, Style};
 
 use unicode_width::UnicodeWidthStr;
 
+use crate::config::AgentKind;
 use crate::prompt::PromptLine;
-use crate::quota::Health;
+use crate::quota::{Health, Standing};
 
 /// Where each part of the interface goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,6 +21,18 @@ pub struct Areas {
     pub pane: Rect,
     pub prompt: Rect,
     pub status: Rect,
+}
+
+/// Columns of the prompt bar that hold the message: the label has its own,
+/// and one is kept free so the cursor always has a place.
+pub fn prompt_text_width(cols: u16) -> usize {
+    usize::from(cols).saturating_sub(PROMPT_LABEL.chars().count() + 1).max(1)
+}
+
+/// The most rows the prompt bar grows to on a screen whose agent has
+/// `pane_height` rows: a third of them, and never more than eight.
+pub fn prompt_max_rows(pane_height: u16) -> usize {
+    usize::from(pane_height / 3).clamp(1, 8)
 }
 
 /// Splits the terminal. The agent's screen gets every row the three
@@ -45,9 +60,26 @@ pub enum TabMark {
     Idle,
 }
 
+/// What an agent that is not on screen is up to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabNote {
+    #[default]
+    Quiet,
+    /// `↻` at work.
+    Working,
+    /// `?` waiting for an answer from the user.
+    Asking,
+    /// `✓` finished since the tab was last looked at.
+    Finished,
+}
+
 pub struct TabView {
     /// The agent, with its model when alb knows it: `claude·sonnet`.
     pub name: String,
+    /// The agent's name alone, as alb's own lines write it.
+    pub agent: String,
+    /// Whose CLI it is, which gives it its colour.
+    pub kind: AgentKind,
     pub mark: TabMark,
     /// The agent program is running.
     pub running: bool,
@@ -55,6 +87,53 @@ pub struct TabView {
     pub attention: bool,
     /// Out of quota (`◐`) or in need of a login (`✗`).
     pub health: Health,
+    /// What it is doing while another tab is on screen.
+    pub note: TabNote,
+}
+
+/// One subscription in the readout at the right of the tab line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Usage {
+    /// Whose it is, which gives the label its colour.
+    pub kind: AgentKind,
+    /// `claude`, or `agy gemini` for one family of an agent's models.
+    pub label: String,
+    /// How full its fullest window is, in percent.
+    pub used: u8,
+    pub standing: Standing,
+}
+
+impl Usage {
+    /// The figure behind a gauge of one cell that fills as quota is used:
+    /// `▅ 55%`.
+    fn figure(&self) -> String {
+        const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+        let level = (usize::from(self.used.min(100)) * 7 + 50) / 100;
+        format!("{} {}%", LEVELS[level], self.used)
+    }
+}
+
+/// The colour an agent wears wherever alb names it: the colour of its maker.
+/// These are numbers of the xterm table of 256 colours, which every terminal
+/// shows alike. A terminal with a light background gets darker ones.
+pub fn hue(kind: AgentKind, light: bool) -> Option<Color> {
+    let (on_dark, on_light) = match kind {
+        AgentKind::Claude => (173, 166),
+        AgentKind::Codex => (36, 29),
+        AgentKind::Agy => (75, 26),
+        AgentKind::Gemini => (141, 92),
+        AgentKind::Other => return None,
+    };
+    Some(Color::Indexed(if light { on_light } else { on_dark }))
+}
+
+/// Black, whatever the terminal's theme calls black: the letters on a tab
+/// that is filled with a colour.
+const INK: Color = Color::Indexed(16);
+
+/// One wording of the readout as plain text.
+pub fn usage_words(items: &[Usage]) -> String {
+    items.iter().map(|item| format!("{} {}", item.label, item.figure())).collect::<Vec<_>>().join(" · ")
 }
 
 pub enum Body<'a> {
@@ -95,10 +174,14 @@ pub struct View<'a> {
     pub status: String,
     /// The status is a short-lived message and should stand out.
     pub status_is_notice: bool,
-    /// Right side of the status line: key reminders.
+    /// Right side of the status line: key reminders, joined by " · " with
+    /// the most useful first. The last ones go when the line is short.
     pub hint: String,
     /// Right side of the tab line: how much of each subscription is used.
-    pub usage: String,
+    /// The longest wording first; the first one that fits is shown.
+    pub usage: Vec<Vec<Usage>>,
+    /// The terminal alb runs in has a light background.
+    pub light: bool,
     /// Shown dim in the prompt bar while nothing is typed there: where
     /// typing goes right now.
     pub placeholder: String,
@@ -107,6 +190,7 @@ pub struct View<'a> {
 /// What `draw` put where, for mouse clicks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Drawn {
+    /// `areas.prompt` is the bar as drawn, with every row it grew to.
     pub areas: Areas,
     pub tab_hitboxes: Vec<Rect>,
     /// Where the text cursor was placed, if it is shown.
@@ -114,7 +198,7 @@ pub struct Drawn {
 }
 
 pub fn draw(frame: &mut Frame, view: &View) -> Drawn {
-    let areas = layout(frame.area());
+    let mut areas = layout(frame.area());
     let buf = frame.buffer_mut();
 
     let tab_hitboxes = draw_tabs(view, areas.tabs, buf);
@@ -138,14 +222,20 @@ pub fn draw(frame: &mut Frame, view: &View) -> Drawn {
         }
         Body::Message(text) => draw_message(text, areas.pane, buf),
         Body::Panel(lines) => {
+            let names = names(view);
+            let (x, right) = (areas.pane.x + 1, areas.pane.right());
             for (i, line) in lines.iter().enumerate().take(usize::from(areas.pane.height)) {
-                let style = if i == 0 { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() };
-                put(buf, areas.pane.x + 1, areas.pane.y + i as u16, areas.pane.right(), line, style);
+                let y = areas.pane.y + i as u16;
+                match i {
+                    0 => _ = put(buf, x, y, right, line, Style::new().add_modifier(Modifier::BOLD)),
+                    _ => draw_page_line(buf, x, y, right, line, &names),
+                }
             }
         }
     }
 
-    let prompt_cursor = draw_prompt(view, areas.prompt, buf);
+    let (prompt_area, prompt_cursor) = draw_prompt(view, areas.prompt, areas.pane, buf);
+    areas.prompt = prompt_area;
     if view.prompt_focused {
         cursor = prompt_cursor;
     }
@@ -181,35 +271,163 @@ fn draw_tabs(view: &View, area: Rect, buf: &mut Buffer) -> Vec<Rect> {
         }
         let start = x;
         let active = tab.mark == TabMark::Active;
-        let name_style = match (active, tab.attention, tab.running) {
-            (true, _, _) => Style::new().add_modifier(Modifier::BOLD),
-            (false, true, _) => Style::new().fg(Color::Yellow),
-            (false, false, true) => Style::new(),
-            (false, false, false) => DIM,
+        // The tab on screen is filled with its agent's colour. It is the one
+        // loud thing in alb's lines: it says which agent is listening.
+        let filled = active.then(|| match hue(tab.kind, false) {
+            Some(color) => Style::new().bg(color).fg(INK).add_modifier(Modifier::BOLD),
+            None => Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        });
+        let worn = hue(tab.kind, view.light).map_or(Style::new(), |color| Style::new().fg(color));
+        let name_style = match (filled, tab.attention, tab.running) {
+            (Some(filled), ..) => filled,
+            (None, true, _) => Style::new().fg(Color::Yellow),
+            (None, false, true) => worn,
+            (None, false, false) => worn.add_modifier(Modifier::DIM),
         };
-        let (mark, mark_style) = match tab.health {
-            Health::NeedsLogin => ("✗", Style::new().fg(Color::Red)),
-            Health::Cooling => ("◐", Style::new().fg(Color::Yellow)),
-            Health::Ok if tab.running => (if active { "●" } else { "○" }, Style::new().fg(Color::Green)),
-            Health::Ok => (if active { "●" } else { "○" }, DIM),
+        let (mark, mark_style) = match (tab.health, tab.note) {
+            (Health::NeedsLogin, _) => ("✗", Style::new().fg(Color::Red)),
+            (Health::Cooling, _) => ("◐", Style::new().fg(Color::Yellow)),
+            (Health::Ok, TabNote::Asking) if !active => {
+                ("?", Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+            }
+            (Health::Ok, TabNote::Working) if !active => ("↻", Style::new().fg(Color::Cyan)),
+            (Health::Ok, TabNote::Finished) if !active => ("✓", Style::new().fg(Color::Green)),
+            (Health::Ok, _) if tab.running => (if active { "●" } else { "○" }, Style::new().fg(Color::Green)),
+            (Health::Ok, _) => (if active { "●" } else { "○" }, DIM),
         };
         x = put(buf, x, area.y, right, &format!(" {} ", tab.name), name_style);
-        x = put(buf, x, area.y, right, mark, mark_style);
-        x = put(buf, x, area.y, right, " ", Style::new());
+        x = put(buf, x, area.y, right, mark, filled.unwrap_or(mark_style));
+        x = put(buf, x, area.y, right, " ", filled.unwrap_or_default());
         hitboxes.push(Rect { x: start, y: area.y, width: x - start, height: 1 });
     }
 
-    // Usage when anything is known, else the name and version.
-    let corner = if view.usage.is_empty() {
-        concat!("alb ", env!("CARGO_PKG_VERSION"), " ").to_string()
-    } else {
-        format!("{} ", view.usage)
+    // Usage when anything is known, else the name and version. On a narrow
+    // screen a shorter wording of the usage is better than none.
+    let fits = |text: &str| {
+        let corner_width = UnicodeWidthStr::width(text) as u16 + 1;
+        (right.saturating_sub(x) > corner_width + 1).then(|| right - corner_width)
     };
-    let corner_width = UnicodeWidthStr::width(corner.as_str()) as u16;
-    if right.saturating_sub(x) > corner_width + 1 {
-        put(buf, right - corner_width, area.y, right, &corner, DIM);
+    if view.usage.is_empty() {
+        let name_and_version = concat!("alb ", env!("CARGO_PKG_VERSION"));
+        if let Some(at) = fits(name_and_version) {
+            put(buf, at, area.y, right, name_and_version, DIM);
+        }
+    }
+    for items in &view.usage {
+        let Some(mut at) = fits(&usage_words(items)) else { continue };
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                at = put(buf, at, area.y, right, " · ", DIM);
+            }
+            // Whose it is has the agent's colour. How it stands has the
+            // figure's: quiet while all is well.
+            let label = hue(item.kind, view.light).map_or(DIM, |color| Style::new().fg(color));
+            at = put(buf, at, area.y, right, &item.label, label);
+            at = put(buf, at, area.y, right, " ", Style::new());
+            let figure = match item.standing {
+                Standing::Fine => DIM,
+                Standing::Early => Style::new().fg(Color::Yellow),
+                Standing::Out => Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+            };
+            at = put(buf, at, area.y, right, &item.figure(), figure);
+        }
+        break;
     }
     hitboxes
+}
+
+/// The agents by name, each with the colour it wears.
+fn names<'a>(view: &'a View) -> Vec<(&'a str, Color)> {
+    view.tabs.iter().filter_map(|tab| Some((tab.agent.as_str(), hue(tab.kind, view.light)?))).collect()
+}
+
+/// Writes a line of alb's own with every agent's name in that agent's
+/// colour. A name with a model after it, `agy·claude-sonnet`, is one label
+/// in the agent's colour, and so is a family of an agent's models after the
+/// name: `agy claude`. What stands in brackets is the reason for something
+/// and is written dim. Returns the next free column.
+fn put_named(buf: &mut Buffer, x: u16, y: u16, right: u16, text: &str, base: Style, names: &[(&str, Color)]) -> u16 {
+    let mut x = x;
+    // The colour of the agent named by the word before, while a family of
+    // its models may follow.
+    let mut family_of: Option<Color> = None;
+    let mut brackets = 0usize;
+    for piece in text.split_inclusive(' ') {
+        let word = piece.trim_end_matches(' ');
+        if word.starts_with('(') {
+            brackets += 1;
+        }
+        let style = if brackets > 0 { base.add_modifier(Modifier::DIM) } else { base };
+        let lead = word.len() - word.trim_start_matches(['(', '@', '"', '\'']).len();
+        let core = word[lead..].trim_end_matches([')', ',', '.', ':', ';', '!', '?', '"', '\'', '…']);
+        let tail = &word[lead + core.len()..];
+        let bare = names.iter().find(|(name, _)| core == *name).map(|(_, color)| *color);
+        let labelled = names.iter().find_map(|(name, color)| {
+            let rest = core.strip_prefix(name)?;
+            (rest.starts_with('·') || rest == "'s").then_some(*color)
+        });
+        let color = match (bare, family_of) {
+            (Some(_), Some(agent)) => Some(agent),
+            _ => bare.or(labelled),
+        };
+        x = put(buf, x, y, right, &word[..lead], style);
+        x = put(buf, x, y, right, core, color.map_or(style, |color| style.fg(color)));
+        x = put(buf, x, y, right, tail, style);
+        x = put(buf, x, y, right, &piece[word.len()..], style);
+        family_of = if family_of.is_none() && tail.is_empty() { bare } else { None };
+        if word.ends_with(')') {
+            brackets = brackets.saturating_sub(1);
+        }
+    }
+    x
+}
+
+/// One line of a page of alb's own, such as the usage page. What stands
+/// before the first gap of two spaces is what the line is about, a key or
+/// a subscription, and is bold. A bar has the colour of where its window is
+/// heading, and so has what the line says about it.
+fn draw_page_line(buf: &mut Buffer, x: u16, y: u16, right: u16, line: &str, names: &[(&str, Color)]) {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    let body = &line[indent..];
+    let gap = if indent <= 2 { body.find("  ").unwrap_or(0) } else { 0 };
+    let mut at = put(buf, x, y, right, &line[..indent], Style::new());
+    let (head, bold) = (&body[..gap], Style::new().add_modifier(Modifier::BOLD));
+    // A subscription's row is its agent's all the way: `agy gemini`.
+    let owner = names.iter().find(|(name, _)| head.split(' ').next() == Some(name)).map(|(_, color)| *color);
+    at = match owner {
+        Some(color) => put(buf, at, y, right, head, bold.fg(color)),
+        None => put_named(buf, at, y, right, head, bold, names),
+    };
+    put_named(buf, at, y, right, &body[gap..], Style::new(), names);
+
+    let column = |byte: usize| x + UnicodeWidthStr::width(&line[..byte]) as u16;
+    let mut paint = |from: usize, style: Style| {
+        let start = column(from).min(right);
+        buf.set_style(Rect { x: start, y, width: column(line.len()).min(right) - start, height: 1 }, style);
+    };
+    let (early, used_up) = (line.find("runs out in ~"), line.find("out of quota for another"));
+    if let Some(from) = early {
+        paint(from, Style::new().fg(Color::Yellow));
+    } else if let Some(from) = used_up {
+        paint(from, Style::new().fg(Color::Red));
+    } else if let Some(from) = line.find("on pace") {
+        paint(from, Style::new().fg(Color::Green));
+    } else if line.ends_with("will go unused") {
+        paint(line.rfind("  ").map_or(0, |gap| gap + 2), DIM);
+    }
+    let full = line.contains('█') && !line.contains('░');
+    let bar = match (early.is_some(), full) {
+        (_, true) => Color::Red,
+        (true, false) => Color::Yellow,
+        (false, false) => Color::Green,
+    };
+    for at in x..column(line.len()).min(right) {
+        match buf[(at, y)].symbol() {
+            "█" => buf[(at, y)].set_style(Style::new().fg(bar)),
+            "░" => buf[(at, y)].set_style(DIM),
+            _ => &mut buf[(at, y)],
+        };
+    }
 }
 
 fn draw_message(text: &str, area: Rect, buf: &mut Buffer) {
@@ -225,25 +443,76 @@ fn draw_message(text: &str, area: Rect, buf: &mut Buffer) {
     }
 }
 
-/// Draws the prompt bar and returns where its cursor belongs.
-fn draw_prompt(view: &View, area: Rect, buf: &mut Buffer) -> Option<Position> {
+/// Draws the prompt bar and returns the rows it took and where its cursor
+/// belongs. `area` is the bar's own row. A message that needs more rows
+/// gets them from the bottom of `pane`, up to a third of it.
+fn draw_prompt(view: &View, area: Rect, pane: Rect, buf: &mut Buffer) -> (Rect, Option<Position>) {
     if area.height == 0 {
-        return None;
+        return (area, None);
     }
     let right = area.right();
     let label_style = if view.prompt_focused { Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD) } else { DIM };
-    let x = put(buf, area.x, area.y, right, PROMPT_LABEL, label_style);
-    let room = usize::from(right.saturating_sub(x));
 
     if view.prompt.is_empty() {
-        put(buf, x, area.y, right, &view.placeholder, DIM);
+        let x = put(buf, area.x, area.y, right, PROMPT_LABEL, label_style);
+        let placeholder = clipped(&view.placeholder, usize::from(right.saturating_sub(x)));
+        put_named(buf, x, area.y, right, &placeholder, DIM, &names(view));
         // The first character typed replaces the hint, so the cursor sits on it.
-        return (view.prompt_focused && x < right).then_some(Position::new(x, area.y));
+        return (area, (view.prompt_focused && x < right).then_some(Position::new(x, area.y)));
     }
-    let (shown, cursor_col) = view.prompt.view(room);
-    put(buf, x, area.y, right, &shown, if view.prompt_focused { Style::new() } else { DIM });
-    let cursor_x = x + cursor_col as u16;
-    (cursor_x < right).then_some(Position::new(cursor_x, area.y))
+
+    let rows = view.prompt.rows(prompt_text_width(area.width));
+    let (cursor_row, cursor_col) = view.prompt.cursor_in(&rows);
+    // Rows above the bar's own are borrowed from the agent's screen.
+    let shown = rows.len().min(prompt_max_rows(pane.height)).min(usize::from(pane.height) + 1).max(1);
+    // Keep the row with the cursor in view.
+    let first = if cursor_row >= shown { cursor_row + 1 - shown } else { 0 };
+    let grown = Rect { x: area.x, y: area.y + 1 - shown as u16, width: area.width, height: shown as u16 };
+    for y in grown.y..grown.bottom() {
+        for x in grown.x..right {
+            buf[(x, y)].reset();
+        }
+    }
+
+    let text_style = if view.prompt_focused { Style::new() } else { DIM };
+    let indent = PROMPT_LABEL.chars().count() as u16;
+    for (i, row) in rows.iter().skip(first).take(shown).enumerate() {
+        let y = grown.y + i as u16;
+        // Arrows in the margin say there is more of the message out of view.
+        let more_above = i == 0 && first > 0;
+        let more_below = i + 1 == shown && first + shown < rows.len();
+        match (i, more_above, more_below) {
+            (0, false, _) => put(buf, area.x, y, right, PROMPT_LABEL, label_style),
+            (0, true, _) => put(buf, area.x, y, right, "alb ↑ ", label_style),
+            (_, _, true) => put(buf, area.x, y, right, "    ↓ ", DIM),
+            _ => area.x,
+        };
+        put(buf, area.x + indent, y, right, &view.prompt.shown(*row), text_style);
+    }
+    let cursor_x = area.x + indent + cursor_col as u16;
+    let cursor_y = grown.y + (cursor_row - first) as u16;
+    (grown, (cursor_x < right).then_some(Position::new(cursor_x, cursor_y)))
+}
+
+/// `text` if it fits in `width` columns, else its start with `…` at the cut.
+fn clipped(text: &str, width: usize) -> std::borrow::Cow<'_, str> {
+    if UnicodeWidthStr::width(text) <= width {
+        return text.into();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let wide = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + wide + 1 > width {
+            break;
+        }
+        out.push(c);
+        used += wide;
+    }
+    if width > 0 {
+        out.push('…');
+    }
+    out.into()
 }
 
 fn draw_status(view: &View, area: Rect, buf: &mut Buffer) {
@@ -252,10 +521,18 @@ fn draw_status(view: &View, area: Rect, buf: &mut Buffer) {
     }
     let right = area.right();
     let style = if view.status_is_notice { Style::new().fg(Color::Yellow) } else { Style::new() };
-    let end = put(buf, area.x, area.y, right, &view.status, style);
-    let hint_width = UnicodeWidthStr::width(view.hint.as_str()) as u16;
-    if right.saturating_sub(end) >= hint_width + 2 {
-        put(buf, right - hint_width, area.y, right, &view.hint, DIM);
+    let names = names(view);
+    let end = put_named(buf, area.x, area.y, right, &clipped(&view.status, usize::from(area.width)), style, &names);
+    // The reminders are parts joined by a dot, the most useful first. As
+    // many of them are shown as there is room for.
+    let mut hint = view.hint.as_str();
+    while !hint.is_empty() {
+        let hint_width = UnicodeWidthStr::width(hint) as u16;
+        if right.saturating_sub(end) >= hint_width + 2 {
+            put_named(buf, right - hint_width, area.y, right, hint, DIM, &names);
+            break;
+        }
+        hint = hint.rfind(" · ").map_or("", |cut| &hint[..cut]);
     }
 }
 
@@ -446,13 +723,34 @@ mod tests {
         vec![
             TabView {
                 name: "claude".into(),
+                agent: "claude".into(),
+                kind: AgentKind::Claude,
                 mark: TabMark::Active,
                 running: true,
                 attention: false,
                 health: Health::Ok,
+                note: TabNote::Quiet,
             },
-            TabView { name: "codex".into(), mark: TabMark::Idle, running: true, attention: false, health: Health::Ok },
-            TabView { name: "agy".into(), mark: TabMark::Idle, running: false, attention: false, health: Health::Ok },
+            TabView {
+                name: "codex".into(),
+                agent: "codex".into(),
+                kind: AgentKind::Codex,
+                mark: TabMark::Idle,
+                running: true,
+                attention: false,
+                health: Health::Ok,
+                note: TabNote::Quiet,
+            },
+            TabView {
+                name: "agy".into(),
+                agent: "agy".into(),
+                kind: AgentKind::Agy,
+                mark: TabMark::Idle,
+                running: false,
+                attention: false,
+                health: Health::Ok,
+                note: TabNote::Quiet,
+            },
         ]
     }
 
@@ -466,9 +764,155 @@ mod tests {
             status: "› claude · manual".into(),
             status_is_notice: false,
             hint: "ctrl+\\ prompt".into(),
-            usage: String::new(),
+            usage: Vec::new(),
+            light: false,
             placeholder: String::new(),
         }
+    }
+
+    /// The column at which `needle` begins in row `y`.
+    fn col_of(buf: &Buffer, y: u16, needle: &str) -> u16 {
+        let row = row_text(buf, y);
+        let at = row.find(needle).unwrap_or_else(|| panic!("{needle:?} is not in {row:?}"));
+        row[..at].chars().count() as u16
+    }
+
+    /// The one colour the letters of these cells have.
+    fn fg_span(buf: &Buffer, y: u16, x: u16, width: u16) -> Color {
+        let first = buf[(x, y)].fg;
+        for at in x..x + width {
+            assert_eq!(buf[(at, y)].fg, first, "column {at} of {:?}", row_text(buf, y));
+        }
+        first
+    }
+
+    fn fg(buf: &Buffer, y: u16, needle: &str) -> Color {
+        fg_span(buf, y, col_of(buf, y, needle), needle.chars().count() as u16)
+    }
+
+    /// True when every cell of `needle` is written this way.
+    fn has(buf: &Buffer, y: u16, needle: &str, modifier: Modifier) -> bool {
+        let x = col_of(buf, y, needle);
+        (x..x + needle.chars().count() as u16).all(|at| buf[(at, y)].modifier.contains(modifier))
+    }
+
+    fn item(kind: AgentKind, label: &str, used: u8, standing: Standing) -> Usage {
+        Usage { kind, label: label.into(), used, standing }
+    }
+
+    #[test]
+    fn the_tab_on_screen_is_filled_with_the_colour_of_its_agent() {
+        let e = emu(5, 60, b"");
+        let prompt = PromptLine::default();
+        let mut v = view(Body::Screen(e.screen()), &prompt, false);
+        let (buf, _) = draw_view(&v, 60, 8);
+        // claude is on screen: dark letters on Claude's colour, mark and all
+        let at = col_of(&buf, 0, " claude ● ");
+        for x in at..at + 10 {
+            assert_eq!((buf[(x, 0)].bg, buf[(x, 0)].fg), (Color::Indexed(173), Color::Indexed(16)), "column {x}");
+        }
+        assert!(has(&buf, 0, "claude", Modifier::BOLD));
+        // the others wear their colour as letters, fainter when not running
+        assert_eq!(fg(&buf, 0, "codex"), Color::Indexed(36));
+        assert_eq!(fg(&buf, 0, "agy"), Color::Indexed(75));
+        assert!(has(&buf, 0, "agy", Modifier::DIM) && !has(&buf, 0, "codex", Modifier::DIM));
+        assert_eq!(buf[(col_of(&buf, 0, "codex"), 0)].bg, Color::Reset);
+
+        // on a light background the letters are darker
+        v.light = true;
+        let (buf, _) = draw_view(&v, 60, 8);
+        assert_eq!(fg(&buf, 0, "codex"), Color::Indexed(29));
+
+        // a program alb does not know has no colour of its own
+        v.tabs[0].kind = AgentKind::Other;
+        let (buf, _) = draw_view(&v, 60, 8);
+        assert!(has(&buf, 0, " claude ● ", Modifier::REVERSED | Modifier::BOLD));
+    }
+
+    #[test]
+    fn usage_has_a_gauge_and_the_colour_of_how_it_stands() {
+        let e = emu(5, 90, b"");
+        let prompt = PromptLine::default();
+        let mut v = view(Body::Screen(e.screen()), &prompt, false);
+        v.usage = vec![vec![
+            item(AgentKind::Claude, "claude", 18, Standing::Early),
+            item(AgentKind::Codex, "codex", 55, Standing::Fine),
+            item(AgentKind::Agy, "agy gemini", 100, Standing::Out),
+        ]];
+        let (buf, _) = draw_view(&v, 90, 8);
+        let row = row_text(&buf, 0);
+        assert!(row.trim_end().ends_with("claude ▂ 18% · codex ▅ 55% · agy gemini █ 100%"), "{row:?}");
+        // whose it is: the label, in the agent's colour, family and all
+        assert_eq!(fg_span(&buf, 0, col_of(&buf, 0, "claude ▂"), 6), Color::Indexed(173));
+        assert_eq!(fg_span(&buf, 0, col_of(&buf, 0, "gemini"), 6), Color::Indexed(75));
+        // how it stands: the figure. Amber when it will run out early, red
+        // when it is used up, quiet otherwise.
+        assert_eq!(fg(&buf, 0, "▂ 18%"), Color::Yellow);
+        assert_eq!(fg(&buf, 0, "█ 100%"), Color::Red);
+        assert!(has(&buf, 0, "▅ 55%", Modifier::DIM));
+    }
+
+    #[test]
+    fn an_agent_has_its_colour_wherever_alb_names_it() {
+        let e = emu(5, 100, b"");
+        let prompt = PromptLine::default();
+        let mut v = view(Body::Screen(e.screen()), &prompt, true);
+        v.status = "↵ build → codex (same conversation) · @claude keeps it here".into();
+        v.hint = "/help · ctrl+\\ straight to agy".into();
+        v.placeholder = "→ codex: fix the flaky test".into();
+        let (buf, _) = draw_view(&v, 100, 8);
+        assert_eq!(fg(&buf, 7, "codex"), Color::Indexed(36));
+        assert_eq!(fg(&buf, 7, "claude"), Color::Indexed(173));
+        assert_eq!(fg(&buf, 7, "agy"), Color::Indexed(75));
+        assert_eq!(fg(&buf, 6, "codex"), Color::Indexed(36), "in the bar too");
+        assert_eq!(fg(&buf, 7, "build"), Color::Reset);
+        // the reason is the quiet part
+        assert!(has(&buf, 7, "(same conversation)", Modifier::DIM) && !has(&buf, 7, "build", Modifier::DIM));
+
+        // An agent with its model is one label, and so is one family of an
+        // agent's models: all of it in the colour of the agent.
+        v.status = "› routine → agy·claude-sonnet-5-5 (agy claude is 7% used)".into();
+        let (buf, _) = draw_view(&v, 100, 8);
+        assert_eq!(fg(&buf, 7, "agy·claude-sonnet-5-5"), Color::Indexed(75));
+        assert_eq!(fg_span(&buf, 7, col_of(&buf, 7, "agy claude") + 4, 6), Color::Indexed(75));
+    }
+
+    #[test]
+    fn a_page_of_albs_own_shows_what_matters_in_colour() {
+        let prompt = PromptLine::default();
+        let page = [
+            "Usage",
+            "",
+            "claude        wk  ██░░░░░░░░░░   15%  resets in 6d 21h   runs out in ~13h",
+            "codex         5h  ████░░░░░░░░   34%  resets in 1h 56m   ~44% will go unused",
+            "agy gemini    out of quota for another 3d 15h",
+            "              wk  ████████████  100%  resets in 3d 15h",
+            "A new task    build → claude·sonnet (first choice for build work)",
+            "  @codex fix the test   one task for that agent or model",
+            "  ◐ ✗                   out of quota, needs a login",
+        ];
+        let v = view(Body::Panel(page.iter().map(|line| line.to_string()).collect()), &prompt, true);
+        let (buf, _) = draw_view(&v, 90, 13);
+        // the page starts on the second row of the screen
+        let (claude, codex, gemini, full, task, key, marks) = (3, 4, 5, 6, 7, 8, 9);
+        // what a row is about: bold, and an agent in its colour
+        assert_eq!(fg(&buf, claude, "claude"), Color::Indexed(173));
+        assert!(has(&buf, claude, "claude", Modifier::BOLD) && !has(&buf, claude, "resets", Modifier::BOLD));
+        assert_eq!(fg(&buf, gemini, "gemini"), Color::Indexed(75));
+        assert!(has(&buf, key, "@codex fix the test", Modifier::BOLD) && !has(&buf, key, "one task", Modifier::BOLD));
+        // a bar has the colour of where its window is heading
+        assert_eq!(fg(&buf, claude, "██"), Color::Yellow);
+        assert_eq!(fg(&buf, codex, "████"), Color::Green);
+        assert_eq!(fg(&buf, full, "████████████"), Color::Red);
+        assert!(has(&buf, claude, "░░░░░░░░░░", Modifier::DIM));
+        // and so has what is said about it
+        assert_eq!(fg(&buf, claude, "runs out in ~13h"), Color::Yellow);
+        assert!(has(&buf, codex, "~44% will go unused", Modifier::DIM));
+        assert_eq!(fg(&buf, gemini, "out of quota for another 3d 15h"), Color::Red);
+        assert_eq!(fg(&buf, task, "claude·sonnet"), Color::Indexed(173));
+        assert!(has(&buf, task, "(first choice for build work)", Modifier::DIM));
+        // words of the help page that only sound like a verdict stay plain
+        assert_eq!(fg(&buf, marks, "out of quota, needs a login"), Color::Reset);
     }
 
     #[test]
@@ -541,9 +985,9 @@ mod tests {
         let e = emu(5, 70, b"");
         let prompt = PromptLine::default();
         let mut v = view(Body::Screen(e.screen()), &prompt, false);
-        v.usage = "codex 5h 22% · wk 41%".into();
+        v.usage = vec![vec![item(AgentKind::Codex, "codex", 41, Standing::Fine)]];
         let (buf, _) = draw_view(&v, 70, 8);
-        assert!(row_text(&buf, 0).trim_end().ends_with("codex 5h 22% · wk 41%"), "{:?}", row_text(&buf, 0));
+        assert!(row_text(&buf, 0).trim_end().ends_with("codex ▄ 41%"), "{:?}", row_text(&buf, 0));
         assert!(!row_text(&buf, 0).contains("alb 0."), "usage replaces the name and version");
     }
 
@@ -589,6 +1033,123 @@ mod tests {
         assert!(buf[(0, 1)].modifier.contains(Modifier::REVERSED));
         assert!(buf[(5, 1)].modifier.contains(Modifier::REVERSED));
         assert!(!buf[(6, 1)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn a_long_message_grows_the_bar_upward_and_the_agent_keeps_its_size() {
+        let e = emu(8, 30, b"agent line");
+        let mut prompt = PromptLine::default();
+        prompt.insert_str("fix the flaky test in the parser and say why");
+        let (buf, drawn) = draw_view(&view(Body::Screen(e.screen()), &prompt, true), 30, 11);
+        // 30 columns: 6 for the label, 1 kept for the cursor, 23 for text
+        assert_eq!(row_text(&buf, 8).trim_end(), "alb › fix the flaky test in");
+        assert_eq!(row_text(&buf, 9).trim_end(), "      the parser and say why");
+        assert!(row_text(&buf, 10).starts_with("› claude · manual"), "the status line stays at the bottom");
+        assert_eq!(drawn.areas.prompt, Rect::new(0, 8, 30, 2));
+        assert_eq!(drawn.areas.pane, Rect::new(0, 1, 30, 8), "the agent's screen is covered, not resized");
+        assert_eq!(drawn.cursor, Some(Position::new(6 + 22, 9)));
+    }
+
+    #[test]
+    fn a_message_of_several_lines_is_shown_line_by_line() {
+        let e = emu(12, 40, b"");
+        let mut prompt = PromptLine::default();
+        prompt.insert_str("first line\nsecond line\n\nlast");
+        let (buf, drawn) = draw_view(&view(Body::Screen(e.screen()), &prompt, true), 40, 15);
+        assert_eq!(row_text(&buf, 10).trim_end(), "alb › first line");
+        assert_eq!(row_text(&buf, 11).trim_end(), "      second line");
+        assert_eq!(row_text(&buf, 12).trim_end(), "");
+        assert_eq!(row_text(&buf, 13).trim_end(), "      last");
+        assert_eq!(drawn.cursor, Some(Position::new(10, 13)));
+    }
+
+    #[test]
+    fn a_message_taller_than_the_bar_may_grow_keeps_the_cursor_in_view() {
+        // 9 rows for the agent: the bar may take 3 of them
+        let e = emu(9, 40, b"");
+        let mut prompt = PromptLine::default();
+        prompt.insert_str("one\ntwo\nthree\nfour\nfive");
+        let (buf, drawn) = draw_view(&view(Body::Screen(e.screen()), &prompt, true), 40, 12);
+        assert_eq!(drawn.areas.prompt.height, 3);
+        assert_eq!(row_text(&buf, 8).trim_end(), "alb ↑ three", "the arrow says there is more above");
+        assert_eq!(row_text(&buf, 10).trim_end(), "      five");
+
+        prompt.up(40);
+        prompt.up(40);
+        prompt.up(40);
+        prompt.up(40);
+        let (buf, drawn) = draw_view(&view(Body::Screen(e.screen()), &prompt, true), 40, 12);
+        assert_eq!(row_text(&buf, 8).trim_end(), "alb › one");
+        assert_eq!(row_text(&buf, 10).trim_end(), "    ↓ three", "and one for more below");
+        assert_eq!(drawn.cursor.map(|at| at.y), Some(8));
+    }
+
+    #[test]
+    fn a_status_too_long_for_the_line_ends_in_an_ellipsis() {
+        let e = emu(5, 30, b"");
+        let prompt = PromptLine::default();
+        let mut v = view(Body::Screen(e.screen()), &prompt, false);
+        v.status = "› build → codex (more quota left than claude, 88% used)".into();
+        let (buf, _) = draw_view(&v, 30, 8);
+        assert_eq!(row_text(&buf, 7), "› build → codex (more quota l…");
+    }
+
+    #[test]
+    fn a_hint_too_long_for_the_line_keeps_its_first_parts() {
+        let e = emu(5, 60, b"");
+        let prompt = PromptLine::default();
+        let mut v = view(Body::Screen(e.screen()), &prompt, false);
+        v.status = "› alb picks the agent".into();
+        v.hint = "/help · ctrl+\\ straight to claude · tab next agent".into();
+        let (buf, _) = draw_view(&v, 80, 8);
+        assert!(row_text(&buf, 7).trim_end().ends_with("tab next agent"), "{:?}", row_text(&buf, 7));
+        let (buf, _) = draw_view(&v, 60, 8);
+        assert!(
+            row_text(&buf, 7).trim_end().ends_with("  /help · ctrl+\\ straight to claude"),
+            "{:?}",
+            row_text(&buf, 7)
+        );
+        let (buf, _) = draw_view(&v, 40, 8);
+        assert!(row_text(&buf, 7).trim_end().ends_with("  /help"), "{:?}", row_text(&buf, 7));
+        let (buf, _) = draw_view(&v, 24, 8);
+        assert_eq!(row_text(&buf, 7).trim_end(), "› alb picks the agent", "no room for any of it");
+    }
+
+    #[test]
+    fn usage_is_worded_shorter_when_the_long_form_does_not_fit() {
+        let e = emu(5, 60, b"");
+        let prompt = PromptLine::default();
+        let mut v = view(Body::Screen(e.screen()), &prompt, false);
+        let claude = item(AgentKind::Claude, "claude", 88, Standing::Fine);
+        let all = vec![
+            claude.clone(),
+            item(AgentKind::Codex, "codex", 43, Standing::Fine),
+            item(AgentKind::Agy, "agy claude", 52, Standing::Fine),
+            item(AgentKind::Agy, "agy gemini", 100, Standing::Out),
+        ];
+        v.usage = vec![all, vec![claude]];
+        let (buf, _) = draw_view(&v, 100, 8);
+        assert!(row_text(&buf, 0).trim_end().ends_with("agy gemini █ 100%"), "{:?}", row_text(&buf, 0));
+        let (buf, _) = draw_view(&v, 60, 8);
+        assert!(row_text(&buf, 0).trim_end().ends_with("  claude ▇ 88%"), "{:?}", row_text(&buf, 0));
+        assert!(!row_text(&buf, 0).contains("codex 43%"), "{:?}", row_text(&buf, 0));
+    }
+
+    #[test]
+    fn a_tab_out_of_view_shows_what_its_agent_is_doing() {
+        let e = emu(5, 60, b"");
+        let prompt = PromptLine::default();
+        let mut v = view(Body::Screen(e.screen()), &prompt, false);
+        v.tabs[1].note = TabNote::Working;
+        v.tabs[2].running = true;
+        v.tabs[2].note = TabNote::Asking;
+        let (buf, _) = draw_view(&v, 60, 8);
+        assert!(row_text(&buf, 0).starts_with(" claude ● │ codex ↻ │ agy ? "), "{:?}", row_text(&buf, 0));
+        v.tabs[1].note = TabNote::Finished;
+        // the tab on screen needs no note: its agent is in plain sight
+        v.tabs[0].note = TabNote::Working;
+        let (buf, _) = draw_view(&v, 60, 8);
+        assert!(row_text(&buf, 0).starts_with(" claude ● │ codex ✓ │ agy ? "), "{:?}", row_text(&buf, 0));
     }
 
     #[test]

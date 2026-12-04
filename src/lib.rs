@@ -8,6 +8,7 @@
 pub mod app;
 pub mod checkpoint;
 pub mod config;
+pub mod history;
 pub mod host;
 pub mod keys;
 pub mod limits;

@@ -2,6 +2,9 @@
 
 Legend: `●` active pane · `○` idle · `◐` cooling down · `✗` needs login
 
+As built (2026-12-04), a tab that is not on screen also shows `↻` while its agent works, `?` when it asks the user
+something and `✓` when it has finished since it was last looked at.
+
 ---
 
 ## Flow 1: First launch (`alb` in a repo)
@@ -35,6 +38,12 @@ Pressing `L` opens the real `agy` login in a pane; ALB never touches the token.
 └────────────────────────────────────────────────────────────────────┘
 ```
 Bottom line always explains *what* was picked and *why*.
+
+As built (2026-12-04): the line also answers before Enter. While a message is in the bar it reads
+`↵ build → claude·sonnet (first choice for build work)`, from the same decision that Enter will act on. When the
+message is about to leave the agent on screen and could stay there, the line ends in `· @claude keeps it here`.
+A message that begins with `!` is a line for the agent's own shell mode. It goes as typed to the agent on screen,
+alb adds nothing to it, and the line says so.
 
 ---
 
@@ -72,6 +81,10 @@ Esc cancels". The snapshot is a commit under `refs/alb/checkpoints/` that leaves
 There is no session translation: the next agent gets a handoff message and reads `.alb/state.md`. The `[g]` key is
 not built.
 
+As built (2026-12-04): the handoff message leads with the request and carries what was said since the next agent
+last took part (each request, the files changed for it and the last reply), so the agent can start without reading
+anything first. A message sent to another agent with `@` gets the same. `.alb/transcript.md` stays the whole record.
+
 ---
 
 ## Flow 5: Override when you *do* care
@@ -107,6 +120,9 @@ Loops never steal focus from your main pane.
 │ Today: 61% of tasks → claude, 27% codex, 12% agy               │
 └────────────────────────────────────────────────────────────────┘
 ```
+As built (2026-12-04): each window also says where it is heading at the rate it has been used since it began
+(`runs out in ~35h`, `~40% will go unused`, `on pace`). Under the windows the page says where a new build, plan and
+routine task would go right now, with the reason, and that a message in a conversation stays with its agent.
 
 ---
 
@@ -125,12 +141,26 @@ Loops never steal focus from your main pane.
    conversation while it has quota to spare. Keys that are not text (Esc, shift+tab, arrows) go to the agent on
    screen, and a question from the agent (permission, menu, trust) gets all keys until it is answered. `ctrl+\`
    types one message straight into the agent. `auto = false` in the config brings the hybrid model back.
+   *As built since 2026-12-04, after the author used it and asked for it to be made convenient:* three keys moved.
+   The up arrow in the bar brings back earlier messages and no longer goes to the agent, whose own history would
+   land in its input box under alb's next message. It still goes to the agent while one of the agent's own lists
+   is being walked (an arrow went to it within the last 30 seconds and no other key since). A slash typed into the
+   empty bar goes straight to the agent, key by key, so the CLI's own menu of commands shows; alb follows what is
+   typed, runs the command itself when it is one of its own, and takes a half-typed one back on Esc. Shift with the
+   left and right arrows shows the previous and next tab.
+   *Changed on 2026-12-04, after the author found alb changing agents when it was not expected:* a follow-up stays
+   with the agent that holds the conversation for as long as that agent can run at all. How much quota it has left
+   is no longer a reason to move, and a quick question no longer changes the model the conversation is on.
 2. **Handoff:** automatic (brief 3s cancel window shown, no confirmation required).
 3. **Layout:** one full-screen agent + tabs.
 4. **Re-balancing:** at every task boundary the router re-scores all providers (true load balancing,
    not just "return to preferred after cooldown"). *As built since 2026-12-03:* a new task goes to the subscription
    with the most quota left, the route order deciding when they are about even. A task boundary is 15 minutes with
    nothing said and no agent at work. Until then messages are follow-ups and stay where the conversation is.
+   *Changed on 2026-12-04:* quota is judged against the clock. A subscription has to spare the share of its quota
+   that is left minus the share of time left before the reset, in the window where that is smallest, so 80% used
+   with a day to go is fine and 80% used with five days to go is not. A new task goes where there is the most to
+   spare. At a task boundary the agent on screen keeps the next message unless another choice is clearly better off.
 5. **Plan approval:** ALWAYS pause for user approval after a plan before building. Enter on its own or an
    unambiguous typed approval (for example, "approved" or "looks good, go ahead") builds it; Esc stops; anything
    that asks for a change goes back to the planner and must be approved again.

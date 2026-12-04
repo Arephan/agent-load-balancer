@@ -2,17 +2,19 @@
 
 I pay for Claude, ChatGPT and Google's AI plan, and I kept running out of quota on one while the others sat idle. Switching by hand means explaining the whole task again to the next tool, and picking a model for every message gets old fast.
 
-alb is a terminal app that runs the real `claude`, `codex` and `agy` programs as tabs and decides which one gets each message. You type in one prompt bar and alb picks the agent and model. The status line tells you who got it and why. If that agent hits its limit, the task moves to another one.
+alb is a terminal app that runs the real `claude`, `codex` and `agy` programs as tabs and decides which one gets each message. You type in one prompt bar and alb picks the agent and model. While you're still typing, the last line shows who is going to get the message and why. If that agent hits its limit, the task moves to another one.
 
-![alb sending a small task to codex because it has more quota left](docs/screenshots/routing.png)
+![a question first asked in Claude, carried on in codex inside alb](docs/screenshots/routing.png)
 
-That's Codex running inside alb. The bottom line says why it got the task: Claude was at 87% for the week.
+That's Codex running inside alb. I had asked Claude about a file and then sent the next question to codex with `@codex`. It arrived with what Claude had said, so codex answered in 8 seconds. The last line is about the message I'm typing now: it will stay in this conversation.
 
 ![a finished plan waiting for Enter](docs/screenshots/plan.png)
 
 A plan is saved to a file and waits. Nothing is built until you say so.
 
 ![the usage panel](docs/screenshots/usage.png)
+
+`/usage` on a bad day. Three weekly limits are on course to run out early, and two 5-hour windows have quota that will expire unused.
 
 ## It only runs the official CLIs
 
@@ -24,15 +26,17 @@ When a tool asks you to trust a folder, log in or update, you get the keyboard a
 
 ## What it does
 
-Every message is routed. There are three kinds of task (planning, building, routine) and each has its own list of agents and models to try. A new task goes to whichever subscription has the most quota left. Follow-ups stay with the agent that already has the context. After 15 quiet minutes the next message counts as a new task.
+Every message is routed. There are three kinds of task (planning, building, routine) and each has its own list of agents and models to try. For a new task alb looks at quota against the clock: 80% used with a day left in the week is fine, 80% used with five days left is not. The task goes to the subscription with the most to spare, so quota that would expire unused gets spent first.
+
+A conversation stays with its agent for as long as that agent can run. The first version moved follow-ups to wherever there was more quota, and I kept sending them back by hand. Now a quick question doesn't even change the model, and `@claude` or `@codex` in front of a message overrules alb. After 15 quiet minutes the agent on screen still keeps the next message unless another one is clearly better off.
 
 A planning task is written to a file, and nothing gets built until you press Enter or type something like "approved". Esc drops it.
 
-When an agent runs out mid-task, alb takes a git snapshot under `refs/alb/checkpoints/`, waits 3 seconds (Esc cancels) and gives the task to the next agent with a note on where things stand. The next agent can catch up because alb keeps one transcript and one state file per project in `.alb/`, built from the agents' own session logs.
+A message that changes agents takes along what the new agent missed: what was asked, which files changed and the last replies. When an agent runs out mid-task, alb takes a git snapshot under `refs/alb/checkpoints/`, waits 3 seconds (Esc cancels) and hands the task to the next agent the same way. The full record is one transcript and one state file per project in `.alb/`, built from the agents' own session logs.
 
 Smaller things:
 
-- the tab bar shows how much of each subscription is used, `/usage` has the detail
+- the tab bar shows how much of each subscription is used, each agent in its own colour. A figure goes yellow if that limit won't last until its reset (red when it's already gone). `/usage` adds where each window is heading and where a new task would go right now
 - if the project has a `CLAUDE.md`, `AGENTS.md` or `GEMINI.md`, the missing names get linked to it (existing files are left alone)
 - `/loop every 10m: run the tests and fix what fails` runs a task on a timer in an agent's headless mode
 
@@ -52,15 +56,21 @@ I've only used it on macOS so far. Linux should work, since nothing in it is Mac
 
 | | |
 |---|---|
-| type, Enter | alb picks the agent and model |
-| `@codex fix the flaky test` | send one task to a named agent or model (`@fable`, `@sonnet`, `@haiku`, `@neon`...) |
+| type, Enter | alb picks the agent and model. The last line shows the pick while you type |
+| `@codex fix the flaky test` | send one task to a named agent or model (`@fable`, `@sonnet`, `@haiku`, `@neon`...). Tab finishes the name |
 | `/pin codex`, `/unpin` | stick to one agent |
+| shift+enter | new line. A long message wraps and the bar gets taller |
+| up, down | messages you sent before |
+| `/` | the agent's own commands, in its own menu |
+| `!ls` | a line for the agent's own shell, sent as typed |
 | `ctrl+\` | type one message straight into the agent on screen |
-| esc, shift+tab, arrows | go to the agent on screen, as they would in that CLI |
-| `alt+1` to `alt+9` | jump to a tab (or click it) |
+| esc, shift+tab, left, right | go to the agent on screen, as they would in that CLI |
+| shift+left, shift+right | previous and next tab (or click one, or `alt+1` to `alt+9`) |
 | `shift+pgup`, `shift+pgdn` | scroll |
 | `/usage`, `/loops`, `/help` | panels |
 | `/quit` or ctrl+c twice | leave |
+
+A tab you aren't looking at shows `↻` while its agent works, `?` when it's waiting on you and `✓` once it's done.
 
 `alb --help` has the full list.
 
@@ -78,7 +88,7 @@ Routes, the keyword lists behind the task types and the agents themselves can be
 
 ## Where it stands
 
-It's a few days old and I use it for my own work, so expect rough edges. Not built yet: a model-based task classifier (it's keyword rules for now), a transcript for agy, and split panes.
+It's a few days old and I use it for my own work, so expect rough edges. Not built yet: a model-based task classifier (it's keyword rules for now) and split panes.
 
 `docs/DESIGN.md` is the design journal. It's long, and it includes the things I got wrong first. `docs/research/` has notes on each CLI's session files and where quota figures can be read without touching a login.
 

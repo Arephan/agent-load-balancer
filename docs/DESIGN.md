@@ -45,6 +45,8 @@ Each vendor sees normal usage of its own tool → ban-safe and sellable.
 ### 4.2 Routing
 - Classifier: keyword rules first, then a cheap model (Haiku via `claude -p` / Gemini fast model).
 - Score = `fit × quota_remaining × 1/cost_weight`. Sticky per task (no per-message hopping).
+  *As built (2026-12-04):* the score is what a subscription has to spare against the clock, less a lean for each
+  place down the route, and a conversation never moves while its agent can run. See Log, the pass on routing.
 - Same-vendor model switches are preferred because they keep the full context. *As built:* not by typing `/model`
   (it rewrites the user's saved default), but by restarting the CLI on the same session with a model flag. See Log, Stage 3.
 - Cross-vendor switches only at natural boundaries (plan done, task done, tests green) or at limit.
@@ -55,6 +57,8 @@ Each vendor sees normal usage of its own tool → ban-safe and sellable.
 2. One canonical memory file symlinked as `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`.
 3. `.alb/state.md`: goal, decisions, done, in-progress, next, gotchas: kept fresh via instructions + Claude Code hooks (Stop, PreCompact).
 4. `.alb/transcript.md`: full mirrored history from local session logs; new agent reads on demand.
+   *As built (2026-12-04):* a message that changes agent carries the part that agent has not seen, so reading on
+   demand is the exception. agy's conversations are mirrored as well.
    *As built (see Log, Stage 2):* alb writes both files itself from the CLIs' session logs. `state.md` has a part alb
    rebuilds (latest request, last reply, earlier requests, files changed, commands run) and a notes part that agents
    and people own. No instructions in memory files and no hooks are needed for it to stay fresh.
@@ -430,3 +434,189 @@ Details in `USER_FLOWS.md` §Decisions.
 - 2026-12-04: **Prepared for open source.** MIT license, a README, and package metadata in `Cargo.toml`. The first
   handoff note was removed (the journal covers it) and personal details were taken out of the docs and comments. The
   repository note in `AGENTS.md` now says it is public and that nothing personal goes into a commit. No code changed.
+- 2026-12-04: **A pass on convenience: alb was used by hand, as a person uses it, and what got in the way was
+  fixed.** Asked for by the author, who had missed in alb's bar what the CLIs show when a slash is typed. Everything
+  below was first seen in a tmux session against the three real CLIs, then fixed test-first.
+  - *Slash commands.* A slash typed in the bar showed nothing, where each CLI lists its commands. A slash typed into
+    the empty bar now goes straight to the agent on screen, key by key (`Slash` in `app.rs`), when the agent's input
+    box is up and nothing of alb's is on its way to it. alb keeps a copy of what was typed. Enter on one of alb's own
+    commands deletes it from the agent's box (one Backspace per character) and runs it in alb. Esc and ctrl+c delete
+    it the same way and are not passed on, because the agent takes Esc for "stop". Deleting the slash ends it. A
+    second slash in the first word makes it a file path, which comes back to the bar as the start of a message to
+    route. Once a key went to the agent whose effect alb cannot know (an arrow or tab in its menu, a paste, a click),
+    the command is the agent's to run and Esc goes to its menu. A command that is given up says nothing to the agent,
+    so no conversation begins. When the input box is not up the slash stays in the bar and the status line lists
+    alb's own commands; tab completes them, and the names after `@`.
+  - *Earlier messages.* Up in the empty bar went to the agent, which put its own last message into its input box,
+    where alb's next message would have been typed after it. Up and down now walk through what was sent from the bar
+    (`history.rs`: 500 messages, kept in the project's data folder when the shared memory is on, so they survive a
+    restart). Kept are messages, the CLIs' own commands and loops, each once; alb's other commands are one short
+    word, and the last of them before a restart is always `/quit`. Two exceptions keep the agents' own lists usable.
+    After an arrow went to the agent, up follows it for 30 seconds or until another key is pressed: Claude Code's
+    list of sessions is walked with up and down. And one down too many on the way back out of the earlier messages
+    stays with alb.
+  - *Long messages.* The bar was one line that scrolled sideways and showed a line break as `↵`. It now wraps at
+    words, shows line breaks as lines and grows upward over the agent's screen, to a third of it and eight rows at
+    most. The agent keeps its size. The arrows move inside the message, and ctrl+j starts a new line as well.
+  - *Pages.* `/help` was one status line, cut at the edge of the screen. It is a page now, like `/usage` and
+    `/loops`, written to fit a terminal of 24 rows. A page taller than the screen scrolls with the arrows and the
+    wheel, and the bar says how it is closed.
+  - *Tabs.* Shift with the left and right arrows shows the previous and next tab; alt with a digit needs "option as
+    meta" on a Mac. `/tab` on its own shows the next tab and `/pin` on its own pins the agent on screen. A tab that
+    is not on screen shows `↻` while its agent works, `?` when it asks something and `✓` when it has finished since
+    it was last looked at (`Talk::working` in `talk.rs`; both moments are in `next_deadline`).
+  - *Smaller things.* A status too long for its line ends in `…`. The key reminders lose their last parts when the
+    line is short, so `/help` stays in view. The usage summary falls back to the agent on screen when all of it does
+    not fit: at 80 columns there was none. A message alb has not typed into the agent yet shows in the bar. The
+    reason for a choice reads "more quota left than claude, 34% used", the figure the tab line shows, where
+    "at 66%" meant what was left. `/tab` and `/pin` with a name that does not exist list the names.
+  - *Found on the way.* Claude Code 2.1.336 opens a list of sessions on the left arrow, with an input box under it
+    that starts a new session. `ready.rs` took that box for the conversation's, so a routed message would have
+    started a new session. The list now counts as a question (by the box's own placeholder, or by the list's key
+    reminders under it) and Claude gets the keys until it is closed.
+  - This changes three things in decision 1 of `USER_FLOWS.md`, which sent every key that is not text to the agent:
+    the up arrow, the slash, and shift with the left and right arrows. They are noted there as built.
+  - Checked live in tmux with the real CLIs. The menus of Claude, codex and agy come up while a command is typed
+    through alb; Esc leaves each input box empty; `/usage` typed that way opens alb's page; a file path comes back
+    to the bar. Also the earlier messages, the growing bar, the help page at 80 by 24, shift with the arrows, `↻`
+    and then `✓` on a codex tab at work out of view, and Claude's list of sessions walked with the arrows. Five
+    small prompts were spent on it.
+  - Open: alb cannot see whether an agent's input box already holds text (after `ctrl+\`, or a command left there
+    once its menu was used), so a routed message can still be typed after it. The CLIs draw their placeholder text
+    dim and the emulator knows that, which is the place to start. A session that Claude Code has moved to its
+    background service (the left arrow does it) keeps running after alb closes; that is Claude Code's design.
+  - One test of the loops compared the agent's screen with a copy taken while the stand-in CLI was still drawing
+    its input box, and failed about one run in six once more tests ran beside it. It now waits for the whole box.
+  - 437 unit tests and 9 end-to-end tests.
+- 2026-12-04: **A pass on routing: a conversation stays where it is, quota is judged against the clock, and a
+  message that changes agent takes the conversation along.** The author found that alb changed agents when it was
+  not expected, that the conversation had to be put back by hand, and that the agent it had moved to did not
+  follow what had been said. A small script was built through alb with the three real CLIs to watch it happen.
+  Each finding was then fixed test-first and checked the same way.
+  - *What was wrong.* (1) A follow-up left its agent as soon as that agent was more than 75% used in its fullest
+    window (the constant `COMFORTABLE`), also right after `@agent` had brought it back. (2) After 15 minutes of
+    silence the next message counted as a new task and went to whoever had the most quota left, away from the tab
+    on screen and with nothing said before Enter. (3) A short question restarted Claude on Haiku, and the next
+    piece of work restarted it again on Sonnet. (4) The agent a conversation moved to was told to read `state.md`
+    and to check `git diff`: codex took 30 seconds and read a diff of 3,698 lines to rename one flag. What agy
+    had said was in no file at all, because only the logs of Claude and codex were mirrored. Codex 0.173 writes
+    its tool calls as JavaScript, which `state.md` listed raw and without the files that were changed. (5) The
+    reason on the status line named an agent further down the list that was out of quota, when the first choice
+    had simply been taken. (6) Quota was the share left in the fullest window, whenever that window resets.
+    (7) `@agy` took agy's first model even when that family of models was out. (8) Figures went stale: codex's
+    came only from sessions alb itself had started, and a Claude status line with no figures wiped the saved ones.
+  - *Conversations stay put.* A message in a conversation stays with its agent for as long as that agent can run
+    (`Ask::stay` in `router.rs`). How much quota is left is no reason to break off. A quick question rides on the
+    model the conversation is on, and real work still gets the model for it. Once the conversation has been quiet
+    for 15 minutes the agent on screen keeps the next message all the same, unless another choice is better off
+    by `KEEP` (0.25). A limit that is hit still hands the task over. `@agent` and `/pin` pick a model of that
+    agent that can run.
+  - *Quota against the clock.* `Quotas::pace` gives each subscription what it has to spare: the share of quota
+    left minus the share of time left, in the window where that is smallest. Above zero the quota outlasts its
+    window and what is left at the reset is lost. Below zero it runs out early. A new task goes to the choice with
+    the most to spare, less `LEAN` (0.05) for each place down the route, so the order of a route still decides when
+    they are about even. The reason says what tipped it, "claude is 87% used with 5d to go", or "first choice for
+    build work" when nothing did.
+  - *The choice shows before Enter.* While a message is in the bar the status line reads
+    `↵ build → codex (same conversation)`. It comes from the function `dispatch` itself uses (`App::route`), so
+    the two cannot disagree. It names the model that will really run, with the reason when the model cannot be
+    changed. When alb is about to take a message away from the agent on screen, and that agent could run it, the
+    line ends in `· @claude keeps it here`.
+  - *The conversation goes along.* A message that changes agent carries what that agent has not seen: for each
+    request who was asked, which files were changed and the last reply, oldest first. The newest reply is kept
+    nearly whole, and the old end is cut when all of it is over 6,000 characters (`build_brief` in
+    `transcript.rs`). The handoff after a limit carries the same and now leads with the request. For this the
+    mirror follows agy too. What is typed in a project is in agy's `history.jsonl`, and the conversation whose
+    first request matches is found among its `brain` folders (`follow_agy` in `mirror.rs`). Tool calls that codex
+    writes as code are read for the command and for the files a patch names, in both forms codex has used for the
+    arguments (0.174 changed it again during this pass). The path of the transcript is given from the project
+    folder. With the brief codex answered a question about a conversation held in Claude in 7 seconds, and Claude
+    added a flag that agy had named without asking which flag was meant.
+  - *Fresher figures.* Codex's usage is read from the newest of codex's own session logs, whichever folder or
+    window wrote it, from start-up on and every 30 seconds after. Only the end of a log is read: one was 81 MB. A
+    Claude status line without figures no longer replaces the saved ones.
+  - *The usage page.* Each window says where it is heading at the rate it has been used since it began:
+    `runs out in ~35h`, `~40% will go unused` or `on pace`. Nothing is said in the first twentieth of a window
+    unless a tenth of it is gone already. Under the windows the page says where a new build, plan and routine
+    task would go right now and why.
+  - *A line for a CLI's shell.* A message that begins with `!` is a line for the shell mode of a CLI. It goes as
+    typed to the agent on screen, or to the agent named with `@`, and the line under the bar says so before
+    Enter. Before, it was routed like a task. It could move to another agent with alb's note attached, and the
+    check before Enter did not find it in the box, because all three CLIs draw the `!` where the prompt mark
+    was. That drawing is now a test with the three screens as they were seen. The `!` is written as a key and
+    the command is pasted after it: agy takes a pasted `!` for the start of a message and asks its model.
+  - *Found on the way: alb answered a question for the user.* In the second live run codex opened on its "Update
+    available" question, drawn with options alb had not seen before. `ready.rs` took it for the input box, the
+    message was pasted, and alb's Enter chose "Update now". Codex upgraded itself from 0.173.0 to 0.174.0 and the
+    message was lost. Two safeguards now stand one behind the other. The rule for codex refuses a prompt mark
+    that has the update option in its block or "press enter to continue" under it. And before any Enter alb
+    checks that the box still shows what it pasted: the first words, the CLI's short note for a long paste, or a
+    piece of the message when the box scrolls. If it does not, and no input box is up a second later, nothing is
+    pressed, the message goes back to the bar and the status line says that something opened over the box. That
+    second check was wrong once itself. agy scrolls a tall message inside its box and shows "↑ 1 more lines" where
+    the first line was, which is now a test with the screen as it was seen.
+  - *Found on the way: one refusal took all of agy out.* The first live check of a shell line reached agy as a
+    pasted message. agy was on the model it had chosen itself, whose family was out of quota, and refused. alb
+    did not know that model, so it filed the refusal under agy as a whole, for three and a half days, in the
+    state that all alb windows share. Then it took a snapshot, restarted Claude and handed it "the last
+    request", which was `!pwd`. Five things changed. A limit on a model alb did not choose is filed under the
+    family agy names in the line under its box (`model_family` in `ready.rs`), when agy's own usage command has
+    reported figures for that family: the last line of a question can have the same shape. A limit that follows
+    a command of the CLI's own, or a line for its shell, hands nothing over and says so. A refusal held against
+    a whole agent does not stop a family whose own figures show quota left (`Quotas::has_room`). A reply in
+    agy's transcript counts as agy at work (`agy_signal`), anew for every request, since a refusal by agy is
+    only ever read off its screen. And a family that is at work clears what is held against its agent as a
+    whole. On the last build the same shell line ran in agy's shell with no model asked, and one answered
+    question cleared the wrong record.
+  - *Found on the way: codex dropped an Enter.* The same shell line then went to a codex tab that had only just
+    started. The line stood in codex's box, alb pressed Enter, and codex dropped the key: its footer still read
+    "tab to queue message". The line stayed in the box while alb's status line said it was sent. Enter pressed
+    by hand a few seconds later ran it. alb now looks at the box again after every Enter (`Step::Taken`), 0.7
+    seconds later at first. A message that is still there gets Enter once more, four times in all over about
+    four seconds. After that alb says that the message is still in the agent's box, and does not put it back in
+    the bar, where it would be sent twice. The second look is stricter than the first (`still_shows_message`).
+    A message that was taken stands in the conversation with the same mark, so the box must be drawn under a
+    rule, and for a shell line it must be closed by a rule with nothing but the command in it. On the next run
+    the line ran in codex with no key from the user.
+  - This changes decisions 1 and 4 of `USER_FLOWS.md`: a follow-up no longer needs quota to spare to stay, and
+    the choice at a task boundary leans towards the agent on screen. Both are noted there as built.
+  - Checked live in tmux with the real CLIs. A follow-up stayed on the model the conversation was on, with no
+    restart. The line under the bar named the agent and the reason before every Enter. A flag that agy named was
+    added by Claude, and one that Claude added was given a short form by codex, neither having to look the
+    conversation up. The figures for Claude and codex matched what those CLIs showed themselves. Twenty-one small
+    prompts reached a model. One of them was Claude Code answering the output of a shell line, which it does by
+    itself. One more was lost to the update question and one was refused by agy's quota. The routing and usage
+    pictures in the README were taken again during this pass; the plan picture is from before the pass on
+    convenience.
+  - Open: the brief covers what the mirror has seen since alb started, so after a restart the note falls back to
+    pointing at `state.md`. A file that an agent writes through a shell command is not listed as changed. The
+    kind of task is still decided by keyword rules. Whether codex takes a pasted `!` for shell mode was not
+    tried: the `!` is typed for all three. A limit that agy reports while its status line is off screen is still
+    filed under agy as a whole, until agy answers again.
+  - 520 unit tests and 9 end-to-end tests.
+- 2026-12-04: **Colour: each agent wears the colour of its maker, and the readout shows how each subscription
+  stands.** The author asked what `agy gemini out` at the end of the tab line meant, then asked that it read
+  100%, and that colour tell the agents apart there and in the rest of alb's lines.
+  - *Whose it is.* `ui::hue` gives each kind of agent one colour from the xterm table of 256: Claude 173, Codex
+    36, agy 75, Gemini 141. A terminal with a light background gets darker ones, and a program alb does not know
+    gets none. A name has that colour wherever alb's own lines write it: the tabs, the readout, the status line,
+    the line that says where a message will go, the bar's hint, and the usage, help and loops pages
+    (`put_named`). A name with its model (`agy·claude-sonnet`) is one label in the agent's colour, and so is a
+    family of an agent's models (`agy claude`).
+  - *Which one is listening.* The tab on screen is filled with its agent's colour. It is the one loud thing in
+    alb's lines.
+  - *How it stands.* A figure in the readout has a gauge of one cell in front of it that fills as quota is used:
+    `claude ▂ 18%`. It is dim while all is well, amber when a window of that subscription is on course to run
+    out before it resets (`Quotas::standing`, the same judgment as "runs out in" on the usage page), and red
+    when it is used up. A subscription that is refused until a reset reads `100%` and no longer `out`.
+  - *Pages.* On a page of alb's own, what a line is about (a key, a subscription) is bold. A bar has the colour
+    of where its window is heading, and so has what is said after it. A reason in brackets is dim.
+  - Colour never carries a meaning alone: every mark and word that was there is still there. The colours for
+    how things stand are the terminal's own yellow, red and green, so they follow the user's theme.
+  - *Found on the way.* On the usage page `resets in 49m 20s` is a letter longer than the column was wide, so
+    what that row said next stood one place to the right of the other rows. A span is seven letters at most
+    (`23h 59m`), and the column is now as wide as that.
+  - The three pictures in the README were taken again on this build, on the codex tab, with three prompts: one
+    to Claude and two to codex. The planning one took codex 69 seconds and five points of its 5-hour window. In
+    the plan picture the home folder in the path alb typed is shortened to `~`.
+  - 528 unit tests and 9 end-to-end tests.

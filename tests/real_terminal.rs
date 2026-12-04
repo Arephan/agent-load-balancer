@@ -346,6 +346,78 @@ fn what_is_typed_goes_through_alb_and_reaches_the_agent_it_picks() {
 }
 
 #[test]
+fn a_slash_reaches_the_agent_at_once_and_the_up_arrow_brings_a_message_back() {
+    // the stand-in for Claude Code again; it adds to its record when alb
+    // starts it a second time on another model
+    let claude = "stty raw -echo; printf '%s\\r\\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; exec cat >> $DIR/got.bin";
+    let mut s = Session::start_as_claude("slash", GHOSTTY, claude);
+    s.wait_for_text("❯");
+    s.wait_for_text("picks");
+
+    // a slash begins one of the CLI's own commands, so the keys go to it
+    // as they are typed and its own menu can list what there is
+    s.type_keys(b"/co");
+    let mut expected = b"/co".to_vec();
+    let got = wait_for_file(&s.dir.join("got.bin"), &expected);
+    assert_eq!(String::from_utf8_lossy(&got), String::from_utf8_lossy(&expected));
+
+    // Esc takes the half-typed command back out of the agent's input box.
+    // The Esc itself stays with alb: the agent would take it for "stop".
+    s.type_keys(b"\x1b[27u");
+    expected.extend_from_slice(b"\x7f\x7f\x7f");
+    let got = wait_for_file(&s.dir.join("got.bin"), &expected);
+    assert_eq!(
+        String::from_utf8_lossy(&got).escape_debug().to_string(),
+        String::from_utf8_lossy(&expected).escape_debug().to_string()
+    );
+
+    s.type_keys(b"add a button");
+    s.type_keys(b"\r");
+    expected.extend_from_slice(b"add a button\r");
+    let got = wait_for_file(&s.dir.join("got.bin"), &expected);
+    assert_eq!(
+        String::from_utf8_lossy(&got).escape_debug().to_string(),
+        String::from_utf8_lossy(&expected).escape_debug().to_string()
+    );
+
+    // the up arrow is alb's: it puts the message back in the bar, and
+    // Enter sends it again. The agent never sees the arrow.
+    s.type_keys(b"\x1b[A");
+    s.type_keys(b"\r");
+    expected.extend_from_slice(b"add a button\r");
+    let got = wait_for_file(&s.dir.join("got.bin"), &expected);
+    assert_eq!(
+        String::from_utf8_lossy(&got).escape_debug().to_string(),
+        String::from_utf8_lossy(&expected).escape_debug().to_string()
+    );
+
+    let (code, ..) = s.quit(b"");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn shift_and_an_arrow_shows_the_next_tab() {
+    let dir = unique_dir("tabs");
+    let agent = |name: &str, says: &str| {
+        format!(
+            "[[agent]]\nname = \"{name}\"\ncommand = \"/bin/bash\"\nargs = [\"--norc\", \"-c\", {}]\n",
+            toml_string(&format!("printf '{says}'; exec cat"))
+        )
+    };
+    let agents = format!("{}\n{}", agent("one", "FIRST-TAB"), agent("two", "SECOND-TAB"));
+    let mut s = Session::start_in(dir, PLAIN, &agents);
+    s.wait_for_text("FIRST-TAB");
+    assert!(find(&s.output(), b"SECOND-TAB").is_none(), "an agent starts when its tab is first shown");
+
+    // shift+right, as terminals send it with and without the kitty
+    // protocol. It needs no setting, which alt with a digit does on a Mac.
+    s.type_keys(b"\x1b[1;2C");
+    s.wait_for_text("SECOND-TAB");
+    let (code, ..) = s.quit(b"\x1c");
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn the_status_line_helper_prints_usage_and_saves_it() {
     // what Claude Code runs as its status line in a session alb started
     use std::process::{Command, Stdio};

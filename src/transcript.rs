@@ -184,10 +184,121 @@ pub fn parse_codex_line(line: &str) -> Vec<Turn> {
         (Some("response_item"), Some(kind @ ("custom_tool_call" | "function_call"))) => {
             let input = payload[if kind == "function_call" { "arguments" } else { "input" }].as_str().unwrap_or("");
             let name = payload["name"].as_str().unwrap_or("tool").to_string();
-            vec![turn(at, TurnKind::Tool { name, detail: one_line(input, DETAIL_LIMIT), file: None })]
+            // Since codex 0.173 a tool call is a piece of JavaScript that
+            // calls the tools, and a patch made that way is logged nowhere
+            // else. The command or the files are what is worth keeping.
+            let patched = if name == "exec" { patched_files(input) } else { Vec::new() };
+            if !patched.is_empty() {
+                return patched
+                    .into_iter()
+                    .map(|path| {
+                        turn(at, TurnKind::Tool { name: "apply_patch".into(), detail: path.clone(), file: Some(path) })
+                    })
+                    .collect();
+            }
+            let detail = code_command(input).unwrap_or_else(|| input.to_string());
+            vec![turn(at, TurnKind::Tool { name, detail: one_line(&detail, DETAIL_LIMIT), file: None })]
         }
         _ => Vec::new(),
     }
+}
+
+/// The files a patch changes, in the order it names them. The patch may be
+/// plain text or sit inside a string in a piece of code, where its line
+/// breaks are written as `\n`.
+fn patched_files(text: &str) -> Vec<String> {
+    const MARKERS: [&str; 3] = ["*** Update File: ", "*** Add File: ", "*** Delete File: "];
+    let mut files: Vec<String> = Vec::new();
+    for line in text.replace("\\n", "\n").lines() {
+        let Some(path) = MARKERS.into_iter().find_map(|marker| line.split_once(marker)) else { continue };
+        let path = path.1.trim_end_matches(['"', ';', '\'', '`']).trim();
+        if !path.is_empty() && !files.iter().any(|seen| seen == path) {
+            files.push(path.to_string());
+        }
+    }
+    files
+}
+
+/// The shell command in a piece of code that calls codex's `exec_command`.
+/// The arguments are written as a JavaScript object (`cmd: "..."`) by some
+/// versions and as JSON (`"cmd":"..."`) by others.
+fn code_command(script: &str) -> Option<String> {
+    let rest = script.match_indices("cmd").find_map(|(at, word)| {
+        // The key itself, not the end of a longer word.
+        let before = script[..at].chars().next_back();
+        if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            return None;
+        }
+        let after = script[at + word.len()..].trim_start_matches(['"', '\'']).trim_start();
+        Some(after.strip_prefix(':')?.trim_start())
+    })?;
+    let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\'' | '`'))?;
+    let mut command = String::new();
+    let mut chars = rest[1..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next()? {
+                'n' => command.push('\n'),
+                't' => command.push('\t'),
+                other => command.push(other),
+            },
+            c if c == quote => return Some(command),
+            c => command.push(c),
+        }
+    }
+    None
+}
+
+/// Turns found in one line of the readable transcript agy keeps of a
+/// conversation (`transcript_full.jsonl`). One line is one step.
+pub fn parse_agy_line(line: &str) -> Vec<Turn> {
+    let Ok(record) = serde_json::from_str::<Value>(line) else { return Vec::new() };
+    let at = record["created_at"].as_str().unwrap_or("");
+    let content = record["content"].as_str().unwrap_or("").trim();
+    match record["type"].as_str() {
+        Some("USER_INPUT") => {
+            let asked = as_asked(agy_request(content));
+            if asked.is_empty() { Vec::new() } else { vec![turn(at, TurnKind::User(asked.to_string()))] }
+        }
+        Some("PLANNER_RESPONSE") => {
+            let mut turns = Vec::new();
+            if !content.is_empty() {
+                turns.push(turn(at, TurnKind::Assistant(content.to_string())));
+            }
+            let calls = record["tool_calls"].as_array().map(Vec::as_slice).unwrap_or_default();
+            turns.extend(calls.iter().map(|call| turn(at, agy_tool(call))));
+            turns
+        }
+        // What tools printed (GENERIC) and what agy told itself.
+        _ => Vec::new(),
+    }
+}
+
+/// What the user typed, out of the tags agy wraps around it.
+pub fn agy_request(content: &str) -> &str {
+    let inner = content.split_once("<USER_REQUEST>").map_or(content, |(_, rest)| rest);
+    inner.split_once("</USER_REQUEST>").map_or(inner, |(asked, _)| asked).trim()
+}
+
+fn agy_tool(call: &Value) -> TurnKind {
+    const DETAIL_KEYS: [&str; 7] = ["CommandLine", "Path", "AbsolutePath", "TargetFile", "Url", "query", "toolSummary"];
+    const FILE_KEYS: [&str; 3] = ["Path", "AbsolutePath", "TargetFile"];
+    const WRITING: [&str; 5] = ["edit", "write", "create", "replace", "delete"];
+
+    let name = call["name"].as_str().unwrap_or("tool").to_string();
+    let args = &call["args"];
+    let detail = DETAIL_KEYS
+        .into_iter()
+        .find_map(|key| args[key].as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| args.to_string());
+    let file = WRITING
+        .iter()
+        .any(|verb| name.contains(verb))
+        .then(|| FILE_KEYS.into_iter().find_map(|key| args[key].as_str()))
+        .flatten()
+        .map(str::to_string);
+    TurnKind::Tool { name, detail: one_line(&detail, DETAIL_LIMIT), file }
 }
 
 /// The folder a Codex rollout was recorded in and when it began, read from
@@ -225,6 +336,15 @@ pub fn claude_signal(line: &str, agent: &str) -> Option<Signal> {
         };
     }
     record["message"]["model"].as_str().is_some_and(|model| model != "<synthetic>").then_some(Signal::Working { agent })
+}
+
+/// What one step of an agy transcript says about the agent. agy logs no
+/// refusal, so there is only the good news: a reply from its model means
+/// it is at work, and whatever kept it out before is over.
+pub fn agy_signal(line: &str, agent: &str) -> Option<Signal> {
+    let step = serde_json::from_str::<Value>(line).ok()?;
+    (step["type"] == "PLANNER_RESPONSE" && step["source"] == "MODEL")
+        .then(|| Signal::Working { agent: agent.to_string() })
 }
 
 /// What one line of a Codex rollout file says about the subscription.
@@ -373,7 +493,7 @@ fn cut(text: &str, limit: usize) -> String {
 /// over. `turns` is oldest first, each with the agent it happened in.
 /// `previous` is the current file, whose notes are carried over.
 pub fn build_state(project: &Path, turns: &[(String, Turn)], previous: &str) -> String {
-    const COMMAND_TOOLS: [&str; 5] = ["Bash", "exec", "shell", "exec_command", "local_shell"];
+    const COMMAND_TOOLS: [&str; 6] = ["Bash", "exec", "shell", "exec_command", "local_shell", "run_command"];
     let when = |turn: &Turn| clock(&turn.at).map(|clock| format!(", {clock}")).unwrap_or_default();
 
     let mut out = format!(
@@ -448,6 +568,91 @@ pub fn build_state(project: &Path, turns: &[(String, Turn)], previous: &str) -> 
     let notes = previous.split_once(NOTES_MARKER).map_or("", |(_, notes)| notes.strip_prefix('\n').unwrap_or(notes));
     out.push_str(&format!("\n## Notes\n\n{NOTES_MARKER}\n{notes}"));
     out
+}
+
+/// The most a brief may hold, in characters, and the room in it for one
+/// request, for the newest reply and for each reply before that.
+const BRIEF_LIMIT: usize = 6000;
+const BRIEF_ASKED: usize = 400;
+const BRIEF_NEWEST: usize = 1500;
+const BRIEF_REPLY: usize = 300;
+/// The most files named for one request.
+const BRIEF_FILES: usize = 6;
+
+/// What an agent has to be told when it is handed a message from a
+/// conversation held elsewhere: what was asked and answered since it last
+/// took part, oldest first, one request and one answer per pair of lines.
+/// `turns` is oldest first, each with the agent it happened in. `None`
+/// when nothing happened that `reader` has not seen.
+pub fn build_brief(project: &Path, turns: &[(String, Turn)], reader: &str) -> Option<String> {
+    struct Exchange<'a> {
+        agent: &'a str,
+        asked: Option<&'a str>,
+        files: Vec<String>,
+        reply: Option<&'a str>,
+    }
+
+    let seen = turns.iter().rposition(|(agent, _)| agent == reader).map_or(0, |at| at + 1);
+    let mut exchanges: Vec<Exchange> = Vec::new();
+    for (agent, turn) in &turns[seen..] {
+        if let TurnKind::User(text) = &turn.kind {
+            exchanges.push(Exchange { agent, asked: Some(text), files: Vec::new(), reply: None });
+            continue;
+        }
+        // Something said or done with no request before it in what is
+        // kept: it still belongs to its agent.
+        if exchanges.last().is_none_or(|last| last.agent != agent) {
+            exchanges.push(Exchange { agent, asked: None, files: Vec::new(), reply: None });
+        }
+        let last = exchanges.last_mut()?;
+        match &turn.kind {
+            // The last thing an agent says to a request is its answer; what
+            // it says on the way there is not worth passing on.
+            TurnKind::Assistant(text) => last.reply = Some(text),
+            TurnKind::Tool { file: Some(path), .. } => {
+                let shown = Path::new(path).strip_prefix(project).map_or(path.clone(), |p| p.display().to_string());
+                if !last.files.contains(&shown) {
+                    last.files.push(shown);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // The newest first, until the room is used up.
+    let mut parts: Vec<String> = Vec::new();
+    let mut used = 0;
+    for (back, exchange) in exchanges.iter().rev().enumerate() {
+        let agent = exchange.agent;
+        let room = if back == 0 { BRIEF_NEWEST } else { BRIEF_REPLY };
+        let mut files = exchange.files.iter().take(BRIEF_FILES).cloned().collect::<Vec<_>>().join(", ");
+        if exchange.files.len() > BRIEF_FILES {
+            files.push_str(&format!(" and {} more", exchange.files.len() - BRIEF_FILES));
+        }
+        let did = match (files.is_empty(), exchange.reply) {
+            (true, Some(reply)) => format!("{agent} replied: {}", one_line(reply, room)),
+            (false, Some(reply)) => format!("{agent} changed {files} and replied: {}", one_line(reply, room)),
+            (false, None) => format!("{agent} changed {files} and had not replied yet"),
+            (true, None) => format!("{agent} had not replied yet"),
+        };
+        let part = match exchange.asked {
+            Some(asked) => format!("User to {agent}: {}\n{did}", one_line(asked, BRIEF_ASKED)),
+            None => did,
+        };
+        let length = part.chars().count() + 1;
+        if back > 0 && used + length > BRIEF_LIMIT {
+            break;
+        }
+        used += length;
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let left_out = parts.len() < exchanges.len();
+    parts.reverse();
+    let brief = parts.join("\n");
+    Some(if left_out { format!("(earlier messages are left out)\n{brief}") } else { brief })
 }
 
 /// Follows a file that another program appends to.
@@ -967,5 +1172,215 @@ mod tests {
         assert!(a.chars().all(|c| c == '-' || c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert!(parts[2].starts_with('4'), "version 4: {a}");
         assert!(matches!(parts[3].chars().next(), Some('8' | '9' | 'a' | 'b')), "variant: {a}");
+    }
+
+    // ---- Codex, tools called as code ---------------------------------------
+
+    /// A tool call as codex 0.173 logs it: a piece of JavaScript.
+    fn codex_code(script: &str) -> String {
+        serde_json::json!({
+            "timestamp": "2026-12-04T16:58:01.000Z",
+            "type": "response_item",
+            "payload": {"type": "custom_tool_call", "name": "exec", "status": "completed", "input": script}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_command_codex_runs_through_code_is_kept_as_the_command() {
+        let script = "const r = await tools.exec_command({\n  cmd: \"python3 tool.py --name \\\"a b\\\" && git status\",\n  workdir: \"/work/app\",\n  yield_time_ms: 10000\n});\ntext(r.output);\n";
+        assert_eq!(
+            kinds(parse_codex_line(&codex_code(script))),
+            [tool("exec", "python3 tool.py --name \"a b\" && git status", None)]
+        );
+    }
+
+    #[test]
+    fn a_command_is_found_however_codex_writes_the_call() {
+        // codex 0.174.0, seen 2026-12-04: the arguments are JSON, keys in
+        // quotes, where 0.173.0 wrote them as a JavaScript object
+        let script = r#"const r = await tools.exec_command({"cmd":"sed -n '1,20p' docs/DESIGN.md && printf '\\n--- state ---\\n'","workdir":"/work/app","yield_time_ms":10000}); text(r.output);"#;
+        assert_eq!(
+            kinds(parse_codex_line(&codex_code(script))),
+            [tool("exec", r"sed -n '1,20p' docs/DESIGN.md && printf '\n--- state ---\n'", None)]
+        );
+        // a word that merely ends in "cmd" is not the command
+        let script = r#"const r = await tools.exec_command({"subcmd": "no", "cmd": "cargo test"});"#;
+        assert_eq!(kinds(parse_codex_line(&codex_code(script))), [tool("exec", "cargo test", None)]);
+    }
+
+    #[test]
+    fn a_patch_codex_applies_through_code_names_the_files_it_changes() {
+        let script = "const patch = \"*** Begin Patch\\n*** Update File: /work/app/tools/wc.py\\n@@\\n-old\\n+new\\n*** Add File: /work/app/notes.md\\n+hello\\n*** End Patch\";\ntext(await tools.apply_patch(patch));\n";
+        assert_eq!(
+            kinds(parse_codex_line(&codex_code(script))),
+            [
+                tool("apply_patch", "/work/app/tools/wc.py", Some("/work/app/tools/wc.py")),
+                tool("apply_patch", "/work/app/notes.md", Some("/work/app/notes.md")),
+            ]
+        );
+    }
+
+    #[test]
+    fn code_that_is_neither_a_command_nor_a_patch_is_kept_as_one_line() {
+        let script = "const a = 1;\nconst b = 2;\ntext(a + b);";
+        assert_eq!(
+            kinds(parse_codex_line(&codex_code(script))),
+            [tool("exec", "const a = 1; const b = 2; text(a + b);", None)]
+        );
+    }
+
+    // ---- agy ----------------------------------------------------------------
+
+    #[test]
+    fn a_reply_from_agys_model_says_the_agent_is_working() {
+        // agy logs no refusal: a request it could not serve is followed by
+        // nothing. A reply from its model is the proof that it works again.
+        let reply = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"ok","model":"m","output_tokens":3}"#;
+        assert_eq!(agy_signal(reply, "agy"), Some(Signal::Working { agent: "agy".into() }));
+        let asked = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hi"}"#;
+        assert_eq!(agy_signal(asked, "agy"), None);
+        assert_eq!(agy_signal("not json", "agy"), None);
+    }
+
+    #[test]
+    fn agy_requests_are_read_without_what_agy_and_alb_wrap_around_them() {
+        let content = format!(
+            "<USER_REQUEST>\nsuggest a name for the flag\n\n{MOVED_NOTE} (codex). Go and look.)\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T11:59:10-05:00.\n</ADDITIONAL_METADATA>"
+        );
+        let line = serde_json::json!({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+            "created_at": "2026-12-04T16:59:10Z", "content": content
+        });
+        assert_eq!(
+            parse_agy_line(&line.to_string()),
+            [Turn { at: "2026-12-04T16:59:10Z".into(), kind: user("suggest a name for the flag") }]
+        );
+    }
+
+    #[test]
+    fn agy_replies_and_what_it_did_are_read_from_one_step() {
+        let line = serde_json::json!({
+            "step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2026-12-04T16:59:12Z", "model": "some-model", "content": "I ran the tests and fixed the flag.",
+            "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "cargo test", "WaitMsBeforeAsync": 500, "toolSummary": "Run the tests"}},
+                {"name": "edit_file", "args": {"Path": "/work/app/tools/wc.py", "Target": "a", "Replacement": "b"}},
+                {"name": "read_file", "args": {"Path": "/work/app/README.md"}}
+            ]
+        });
+        assert_eq!(
+            kinds(parse_agy_line(&line.to_string())),
+            [
+                assistant("I ran the tests and fixed the flag."),
+                tool("run_command", "cargo test", None),
+                tool("edit_file", "/work/app/tools/wc.py", Some("/work/app/tools/wc.py")),
+                tool("read_file", "/work/app/README.md", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn agy_tool_output_and_system_steps_are_not_copied() {
+        for (source, kind) in [("MODEL", "GENERIC"), ("SYSTEM", "SYSTEM_MESSAGE"), ("SYSTEM", "CHECKPOINT")] {
+            let line = serde_json::json!({
+                "step_index": 2, "source": source, "type": kind, "status": "DONE",
+                "created_at": "2026-12-04T16:59:11Z", "content": "SECRET=abc"
+            });
+            assert_eq!(parse_agy_line(&line.to_string()), [], "{kind}");
+        }
+        assert_eq!(parse_agy_line("not json"), []);
+    }
+
+    // ---- the brief for an agent that takes a conversation over -------------
+
+    fn said(agent: &str, kind: TurnKind) -> (String, Turn) {
+        (agent.to_string(), turn("", kind))
+    }
+
+    #[test]
+    fn a_brief_tells_an_agent_what_was_said_since_it_last_took_part() {
+        let file = "/work/app/tools/wc.py";
+        let turns = [
+            said("codex", user("set up the project")),
+            said("codex", assistant("Done, it builds.")),
+            said("claude", user("add a word counter in tools/wc.py")),
+            said("claude", assistant("I will write the file.")),
+            said("claude", tool("Write", file, Some(file))),
+            said("claude", assistant("Added tools/wc.py.\n\nIt splits on whitespace.")),
+            said("claude", user("also count lines, behind a --lines flag")),
+            said("claude", tool("Edit", file, Some(file))),
+            said("claude", tool("Bash", "python3 tools/wc.py --lines x", None)),
+            said("claude", assistant("Added --lines.")),
+        ];
+        assert_eq!(
+            build_brief(Path::new("/work/app"), &turns, "codex").as_deref(),
+            Some(
+                "User to claude: add a word counter in tools/wc.py\n\
+                 claude changed tools/wc.py and replied: Added tools/wc.py. It splits on whitespace.\n\
+                 User to claude: also count lines, behind a --lines flag\n\
+                 claude changed tools/wc.py and replied: Added --lines."
+            )
+        );
+    }
+
+    #[test]
+    fn a_brief_covers_every_agent_the_conversation_went_through() {
+        let turns = [
+            said("claude", user("first")),
+            said("claude", assistant("one")),
+            said("codex", user("second")),
+            said("codex", assistant("two")),
+            said("agy", user("third")),
+            said("agy", assistant("three")),
+        ];
+        let brief = build_brief(Path::new("/p"), &turns, "claude").unwrap();
+        assert_eq!(brief, "User to codex: second\ncodex replied: two\nUser to agy: third\nagy replied: three");
+        // an agent that never took part gets all of it
+        assert!(build_brief(Path::new("/p"), &turns, "other").unwrap().starts_with("User to claude: first\n"));
+    }
+
+    #[test]
+    fn there_is_no_brief_when_the_agent_has_seen_it_all() {
+        let turns = [said("codex", user("first")), said("claude", user("second")), said("claude", assistant("two"))];
+        assert_eq!(build_brief(Path::new("/p"), &turns, "claude"), None);
+        assert_eq!(build_brief(Path::new("/p"), &[], "claude"), None);
+    }
+
+    #[test]
+    fn a_reply_that_never_came_is_said_to_be_missing() {
+        // the agent hit its limit part-way through
+        let turns = [
+            said("claude", user("rework the parser")),
+            said("claude", tool("Edit", "/p/src/parse.rs", Some("/p/src/parse.rs"))),
+        ];
+        assert_eq!(
+            build_brief(Path::new("/p"), &turns, "codex").as_deref(),
+            Some("User to claude: rework the parser\nclaude changed src/parse.rs and had not replied yet")
+        );
+        let turns = [said("claude", user("rework the parser"))];
+        assert_eq!(
+            build_brief(Path::new("/p"), &turns, "codex").as_deref(),
+            Some("User to claude: rework the parser\nclaude had not replied yet")
+        );
+    }
+
+    #[test]
+    fn a_long_conversation_is_cut_at_its_old_end_and_long_text_is_cut_short() {
+        let mut turns = Vec::new();
+        for n in 0..60 {
+            turns.push(said("claude", user(&format!("request number {n} {}", "word ".repeat(40)))));
+            turns.push(said("claude", assistant(&format!("reply number {n} {}", "text ".repeat(400)))));
+        }
+        let brief = build_brief(Path::new("/p"), &turns, "codex").unwrap();
+        assert!(brief.chars().count() <= 7000, "{}", brief.chars().count());
+        assert!(brief.starts_with("(earlier messages are left out)\n"), "{}", &brief[..80]);
+        assert!(brief.contains("request number 59") && brief.contains("reply number 59"));
+        assert!(!brief.contains("request number 0 "));
+        // the newest reply is given more room than the ones before it
+        let last = brief.lines().last().unwrap();
+        let before = brief.lines().rev().nth(2).unwrap();
+        assert!(last.chars().count() > before.chars().count() * 2, "{} vs {}", last.len(), before.len());
+        assert!(last.ends_with('…') && before.ends_with('…'));
     }
 }
